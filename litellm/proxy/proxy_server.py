@@ -11674,32 +11674,68 @@ def _blocked_response_usage(original_response: object | None) -> "litellm.Usage"
     return litellm.Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
 
 
+# 【作用】`chat_completion` 读取请求、补入已认证的身份，再交给共享处理器执行模型调用并返回结果。
+# 课程说的「检查访问权限」从路由鉴权依赖开始。获准后，共享处理器调用 `route_request` 转发请求。
+# 【调用方】收到下面任一路径的 POST 请求且依赖执行成功时，FastAPI 会调用这个函数。
+# 【返回】普通路径可返回字典或响应模型，由框架编码为 JSON。流式路径可返回 `StreamingResponse`。
+# 【异常】模型处理中的两类预期拦截在这里尝试转换为响应。其余 `try` 块内异常交给通用错误处理器。
+# `@` 是装饰器语法。单独看一层，相当于 `chat_completion = router.post(...)(chat_completion)`。
+# `router` 是本文件创建的 FastAPI `APIRouter`（`pip install fastapi`），`.post` 把函数注册为 POST 端点。
 @router.post(
+    # 第一个位置参数是路由路径。OpenAI 兼容端点带 `/v1` 前缀，与请求选用的模型版本无关。
     "/v1/chat/completions",
+    # `Depends` 来自第三方库 `fastapi`，让框架先调用依赖。这里不接收返回值，但依赖失败会中止进入函数。
+    # `user_api_key_auth` 是 `litellm.proxy.auth.user_api_key_auth` 的内部鉴权入口，认证凭据并检查请求权限。
     dependencies=[Depends(user_api_key_auth)],
+    # `tags` 给 OpenAPI 文档里的操作分组，Swagger UI 会按这个标签归类。
     tags=["chat/completions"],
 )
+# 同一函数叠四层 `.post`，把同一个处理函数注册到四条路径。装饰器从最靠近 `def` 的一层开始应用。
 @router.post(
+    # 这个无 `/v1` 前缀的别名也走同一个 chat 处理函数。
     "/chat/completions",
+    # 从别名进入时也需要完成鉴权，不能跳过端点依赖。
     dependencies=[Depends(user_api_key_auth)],
+    # 别名的 OpenAPI 操作也归入 `chat/completions` 标签。
     tags=["chat/completions"],
 )
+# 单独注册带 `engines` 的路径，让把模型写在 URL 里的客户端也能调用同一函数。
 @router.post(
+    # `{model:path}` 把 URL 片段绑定为 `model`，`path` 允许片段含 `/`，例如 `azure/gpt-4o`。
     "/engines/{model:path}/chat/completions",
+    # 从 `engines` 路径进入也必须执行鉴权依赖。
     dependencies=[Depends(user_api_key_auth)],
+    # 在接口文档里，`engines` 版本和标准端点显示在同一组。
     tags=["chat/completions"],
 )
+# 给 Azure OpenAI 兼容的部署路径注册同一个 POST 处理函数。
 @router.post(
+    # 从 `/openai/deployments/` 之后提取部署名，作为函数的 `model` 参数。
     "/openai/deployments/{model:path}/chat/completions",
+    # Azure 兼容地址仍然经过网关自己的鉴权依赖。
     dependencies=[Depends(user_api_key_auth)],
+    # 这个部署路径也放入 `chat/completions` 文档分组。
     tags=["chat/completions"],
+    # `responses` 用 HTTP 状态码作字典键，描述 OpenAPI 响应，不会在这里设置运行时状态码。
+    # 字典里的 `**` 将另一个字典的键值展开。这里合并成功响应说明和错误响应说明。
+    # `ERROR_RESPONSES` 来自内部模块 `litellm.proxy.common_utils.swagger_utils`，包含错误模型和说明。
     responses={200: {"description": "Successful response"}, **ERROR_RESPONSES},
+# 结束 Azure 路由注册。上面的 `responses` 配置只属于这一层装饰器。
 )  # azure compatible endpoint
+# `async def` 定义协程函数。直接调用只得到协程对象，由框架驱动它执行。
+# 像 Swift 的 `async` 函数，运行到会挂起的 `await` 时可以让出执行机会，服务其他请求。
 async def chat_completion(
+    # `Request` 由第三方库 `fastapi` 导出，标注这一类型让框架注入原始请求，可以读取请求头与请求体。
     request: Request,
+    # `Response` 也由 `fastapi` 导出。普通返回值由框架编码，可用这个临时响应对象附加响应头。
     fastapi_response: Response,
+    # 带 `{model:path}` 时从路径取 `model`。另外两条路径把它当可选查询参数，省略时为 `None`。
+    # `str | None` 是联合类型，表示字符串或 `None`，类似 Swift 的 `String?`。
     model: str | None = None,
+    # `UserAPIKeyAuth` 定义在内部模块 `litellm.proxy._types`，是 Pydantic 身份模型，可含用户、团队和组织 ID。
+    # 参数级的 `Depends` 把鉴权返回值注入 `user_api_key_dict`。按默认依赖缓存，同一请求复用鉴权结果。
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+# `)` 结束参数列表，`:` 开始函数体。签名没有写 `->` 返回类型标注。
 ):
     """
 
@@ -11724,126 +11760,244 @@ async def chat_completion(
     ```
 
     """
+    # `global` 声明这些名字绑定到模块级变量。只读取无需声明，本函数没有重新绑定它们。
+    # 本函数使用其中的网关通用配置 `general_settings` 和共享的日志及回调对象 `proxy_logging_obj`。
     global general_settings, user_debug, proxy_logging_obj, llm_model_list
+    # 这四个模块变量保存代理运行时的生成参数、超时和上游基址设置，下方将它们传给请求处理器。
     global user_temperature, user_request_timeout, user_max_tokens, user_api_base
+    # 内部模块 `litellm.proxy.common_utils.http_parsing_utils` 的 `_read_request_body` 读缓存、JSON 或表单。
+    # `await` 等读取协程交回结果。某些无效 JSON 或表单会抛错，这行在下方 `try` 之外。
+    # 例如：`data` 是 `{"model":"support-chat","messages":[{"role":"user","content":"客户问退款怎么处理"}]}`。
+    # `Final` 来自标准库 `typing`，供静态检查器限制重新绑定，和 Swift `let` 不同，字典内容仍能改。
     data: Final = await _read_request_body(request=request)
+    # `is not None` 检查是否有鉴权对象。只有拿到对象才向请求附加身份元数据。
     if user_api_key_dict is not None:
+        # 字典的 `.get` 找不到键时默认返回 `None`。`isinstance` 判断读出的值是否为 `dict`。
+        # 外层 `not` 取反：缺失、字符串等非字典值都进入下一步，保证后面可以用键写入。
         if not isinstance(data.get("metadata"), dict):
             # Covers both missing and JSON-string metadata (multipart /
             # extra_body); otherwise `data["metadata"][k] = v` below raises
             # TypeError on a string value and 500s the request.
+            # 用一个空字典替换缺失或非字典的 `metadata`，已是字典时则保留其他键。
             data["metadata"] = {}
+        # `hasattr` 检查对象有没有 `user_id` 属性。`and` 左边为真才读取右边，且只接受非 `None` 值。
         if hasattr(user_api_key_dict, "user_id") and user_api_key_dict.user_id is not None:
+            # 把已认证的用户 ID 写到 `metadata.user_api_key_user_id`，同名的客户端值会被覆盖。
             data["metadata"]["user_api_key_user_id"] = user_api_key_dict.user_id
+        # 同样检查鉴权对象中是否有可用的 `team_id`，个人请求可能没有团队。
         if hasattr(user_api_key_dict, "team_id") and user_api_key_dict.team_id is not None:
+            # 把团队 ID 写到 `metadata.user_api_key_team_id`，供处理链在元数据中读取。
             data["metadata"]["user_api_key_team_id"] = user_api_key_dict.team_id
+        # 检查鉴权对象是否有非 `None` 的 `org_id`，避免用空值补写组织身份。
         if hasattr(user_api_key_dict, "org_id") and user_api_key_dict.org_id is not None:
+            # 把组织 ID 写到 `metadata.user_api_key_org_id`，与团队 ID 分开保存。
             data["metadata"]["user_api_key_org_id"] = user_api_key_dict.org_id
+        # 组织别名有自己的属性 `organization_alias`，存在且非 `None` 时才补入。
         if hasattr(user_api_key_dict, "organization_alias") and user_api_key_dict.organization_alias is not None:
+            # 用 `user_api_key_org_alias` 保存组织别名，和上一行写入的组织 ID 是不同字段。
             data["metadata"]["user_api_key_org_alias"] = user_api_key_dict.organization_alias
+        # 检查当前鉴权对象是否关联了 Agent，即 `agent_id` 属性存在且非 `None`。
         if hasattr(user_api_key_dict, "agent_id") and user_api_key_dict.agent_id is not None:
+            # 把已认证的 Agent ID 写入 `metadata.agent_id`，保留给后续处理。
             data["metadata"]["agent_id"] = user_api_key_dict.agent_id
 
+    # `ProxyBaseLLMRequestProcessing` 来自内部模块 `litellm.proxy.common_request_processing`。
+    # 为当前请求新建一个共享流程的处理器实例，并让它的 `self.data` 引用刚补过身份的字典。
     base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    # `try` 只保护下面的调用和返回处理。抛错时从下方 `except` 按顺序找匹配的异常类型。
     try:
+        # 调用并等待共享处理流程：处理请求、调用 `route_request`，组装普通或流式结果。
+        # `request=request` 是关键字传参。等号左边是形参名，右边在当前函数里求值。
         result: Final = await base_llm_response_processor.base_process_llm_request(
+            # 把原始 HTTP 请求传给共享处理器，供读取请求地址、获取请求上下文及监测客户端断开等。
             request=request,
+            # 把 FastAPI 的临时响应交给处理器，普通返回路径会在它上面补写响应头。
             fastapi_response=fastapi_response,
+            # 把已认证身份对象单独传给下游，供调用前回调和构造响应头等逻辑使用。
             user_api_key_dict=user_api_key_dict,
+            # `acompletion` 是内部调用类型，告诉 `route_request` 要走异步 chat completion，而非 embeddings 等类型。
             route_type="acompletion",
+            # 共享的 `proxy_logging_obj` 是内部 `litellm.proxy.utils.ProxyLogging` 实例，负责调度请求回调与记录状态。
             proxy_logging_obj=proxy_logging_obj,
+            # `llm_router` 是代理已初始化的 `litellm.Router`，配置模型分组时由下游通过它选择部署，也可以为 `None`。
             llm_router=llm_router,
+            # 传网关通用设置字典，处理器会读例如 `completion_model` 和 `cancel_on_disconnect`。
             general_settings=general_settings,
+            # 传本文件的 `ProxyConfig` 实例，例如供处理器读取 key 或 team 的路由覆盖设置。
             proxy_config=proxy_config,
+            # 传函数对象而不立即调用。处理器要发送流时可以调用它，得到把响应分块编码为 SSE 的异步生成器。
             select_data_generator=select_data_generator,
+            # 传路径或查询参数里的 `model`。没有服务器默认模型时，它可优先于请求体中的模型名。
             model=model,
+            # `user_model` 是代理启动时可指定的模型，处理器选择模型时会先考虑它，再看路径或查询参数的 `model`。
             user_model=user_model,
+            # 传代理的温度设置，值为真时覆盖 `data["temperature"]`，例如设置为 `0.7`。
             user_temperature=user_temperature,
+            # 传代理的请求超时设置，值为真时写入 `data["request_timeout"]`。
             user_request_timeout=user_request_timeout,
+            # 传代理的最大 token 数设置，值为真时覆盖 `data["max_tokens"]`。
             user_max_tokens=user_max_tokens,
+            # 传代理配置的上游 API 基址，值为真时写入 `data["api_base"]`。
             user_api_base=user_api_base,
+            # 传 LiteLLM 代理自身的版本字符串，下游可用于构造响应头等信息。
             version=version,
         )
+        # `BaseModel` 来自第三方库 `pydantic`（`pip install pydantic`）。它是 Pydantic 数据模型的基类。
+        # 如果共享处理器交回的是 Pydantic 对象，例如 chat 回答模型，则在下面显式转成字典。
         if isinstance(result, BaseModel):
+            # 内部工具 `litellm.proxy.utils.model_dump_with_preserved_fields` 调 `.model_dump()` 把模型字段转成字典。
+            # `exclude_unset=True` 略过未设置的字段。工具还过滤 `None`，但会补回指定字段，例如工具调用时的 `content`。
             return model_dump_with_preserved_fields(result, exclude_unset=True)
+        # `else` 承接类型判断，处理其余结果，例如已经构造好的流式 HTTP 响应。
         else:
+            # 直接返回该对象，不把流式响应当字典重新编码。
             return result
+    # `except 类型 as e` 匹配异常并用 `e` 引用它，类似 Swift 的 `catch` 绑定错误对象。
+    # 本文件从 `litellm.integrations.custom_guardrail` 导入 `ModifyResponseException`，它定义在 `litellm.exceptions`。
+    # 护栏要求用拦截消息代替正常回答时进入这里，仍返回 chat 形状，而非普通错误对象。
     except ModifyResponseException as e:
         # Guardrail flagged content in passthrough mode - return 200 with violation message
+        # 取异常携带的请求字典，可能已有处理器补入的调用 ID 和日志对象。
         _data = e.request_data
         # Capture logging_obj before post_call_failure_hook pops it from _data.
+        # 先用 `.get` 保存对象引用。失败回调会从同一字典移除 `litellm_logging_obj`，之后查键就取不到了。
         _logging_obj: Final = _data.get("litellm_logging_obj")
+        # 调用 `ProxyLogging.post_call_failure_hook` 后再组装替代响应，记录失败并运行已配置的回调。
+        # 这里不使用回调返回的替换异常，只等待这次回调完成。
         await proxy_logging_obj.post_call_failure_hook(
+            # 把鉴权对象传给失败回调，例如让回调知道请求归属的用户或团队。
             user_api_key_dict=user_api_key_dict,
+            # 把护栏产生的 `e` 原样交给回调，保留拦截原因和异常类型。
             original_exception=e,
+            # 传异常带来的上下文 `_data`，而非重新解析请求。回调会修改这个字典。
             request_data=_data,
         )
+        # `litellm.ModelResponse` 定义在内部模块 `litellm.types.utils`，通过 `litellm` 包名导出。
+        # 新建 chat 响应模型，默认已经有一条 `choices`，可填入要交给客户端的替代文本。
         _chat_response = litellm.ModelResponse()
+        # 把异常记录的模型名填到输出的 `model`，例如 `support-chat`。
         _chat_response.model = e.model
+        # 列表索引 `[0]` 取第一条候选，把拦截提示写进它的 `message.content`，放在客户端读取回答的位置。
         _chat_response.choices[0].message.content = e.message
+        # 把第一条候选的 `finish_reason` 标成 `content_filter`，与普通回答自然结束区分。
         _chat_response.choices[0].finish_reason = "content_filter"
         # Report the blocked LLM response's real usage (set before the stream
         # branch so both paths carry it); zero for pre-call blocks.
+        # 本文件的 `_blocked_response_usage` 保留原始响应里的 `litellm.Usage`，没有该对象则使用零用量。
+        # 这里给替代响应模型赋值，下面的流式迭代器只复制消息文本，不能据此推断 SSE 一定带上这份用量。
         _chat_response.usage = _blocked_response_usage(e.original_response)
 
+        # 检查能否使用流式格式。`and` 会短路，只有左边通过才索引 `data["stream"]`。
+        # `is True` 要求值就是布尔 `True`。缺失、`None` 或字符串 `"true"` 都不会走这条流式分支。
         if data.get("stream", None) is not None and data["stream"] is True:
+            # 内部类 `litellm.utils.ModelResponseIterator` 这里只产出一个分块。
+            # `convert_to_delta=True` 把正文放进 `delta.content`，即流式输出文本的字段。
             _iterator = litellm.utils.ModelResponseIterator(model_response=_chat_response, convert_to_delta=True)
+            # 用 `litellm.CustomStreamWrapper` 接入 LiteLLM 的统一流接口。
+            # 这个内部类定义在 `litellm.litellm_core_utils.streaming_handler`。
             _streaming_response = litellm.CustomStreamWrapper(
+                # 流从本地构造的一次性迭代器取内容，不需要再调用模型服务。
                 completion_stream=_iterator,
+                # 用异常带的模型名初始化流包装器，和上面的替代响应模型一致。
                 model=e.model,
+                # `cached_response` 让包装器按已有内容的流处理。这里的消息由护栏异常生成，未去读取响应缓存。
                 custom_llm_provider="cached_response",
+                # 传失败回调前保留下来的日志对象，流包装器构造时会读它的 `model_call_details`。
                 logging_obj=_logging_obj,
             )
+            # 调用本文件的 `select_data_generator`，它返回 `async_data_generator`，逐块编码 SSE。
             selected_data_generator = select_data_generator(
+                # 将已经适配的异步响应流交给生成器，作为要转换为 SSE 的数据源。
                 response=_streaming_response,
+                # 生成器使用同一个鉴权对象，例如在流式回调及结束清理中传递调用方身份。
                 user_api_key_dict=user_api_key_dict,
+                # 传经过失败回调的请求上下文，生成器从中读本次流的设置与元数据。
                 request_data=_data,
+                # 原始 `Request` 也要传下去，供生成器结束时清理客户端连接相关状态。
                 request=request,
             )
 
+            # 第三方库 `fastapi.responses` 导出 `StreamingResponse`，框架会迭代其内容并逐块发送。
             return StreamingResponse(
+                # 把异步生成器作为响应内容，不先收集成完整字符串再发送。
                 selected_data_generator,
+                # `text/event-stream` 声明 Server-Sent Events（SSE）格式，例如用 `data: ...` 行和空行划分事件。
                 media_type="text/event-stream",
+                # 透传式拦截明确返回 HTTP 200，让客户端按正常 SSE 读取拦截提示。
                 status_code=200,  # Return 200 for passthrough mode
             )
+        # 普通请求直接返回替代 chat 模型，由 FastAPI 编码成 JSON。
         return _chat_response
+    # 内部 `litellm.exceptions.RejectedRequestError` 也带拒绝原因和请求上下文，构造时设为 400。
     except RejectedRequestError as e:
+        # 从拒绝异常取出当时的请求字典，供后续回调和流式输出使用。
         _data = e.request_data
+        # 同样执行失败回调。当前分支不使用回调返回的替换异常，而是继续构造拒绝提示。
         await proxy_logging_obj.post_call_failure_hook(
+            # 让回调能按鉴权对象里的调用方身份记录失败。
             user_api_key_dict=user_api_key_dict,
+            # 把拒绝异常交给回调，以读取真实失败原因。
             original_exception=e,
+            # 把异常的上下文传入回调，回调会就地移除其中的 `litellm_logging_obj`。
             request_data=_data,
         )
+        # 构造可被 chat 客户端解析的替代响应，复用 `ModelResponse` 默认的一条候选。
         _chat_response = litellm.ModelResponse()
+        # 拒绝原因放进第一条候选的文本字段。这一分支没有把 `finish_reason` 改成 `content_filter`。
         _chat_response.choices[0].message.content = e.message
 
+        # 与上一分支一样，原始请求中只有布尔 `stream=True` 才会尝试通过 SSE 返回拒绝提示。
         if data.get("stream", None) is not None and data["stream"] is True:
+            # 用一次性迭代器把拒绝文本转换成 `delta.content`，供流包装器读取。
             _iterator = litellm.utils.ModelResponseIterator(model_response=_chat_response, convert_to_delta=True)
+            # 把本地的拒绝提示适配成 LiteLLM 的统一流接口，接下来可以用同一个 SSE 生成器。
             _streaming_response = litellm.CustomStreamWrapper(
+                # 传已经生成的单块来源，不再为拒绝提示发起上游模型请求。
                 completion_stream=_iterator,
+                # 从请求数据取模型名，键不存在时用空字符串。这个默认值不会替换显式传入的 `None`。
                 model=data.get("model", ""),
+                # 把本地生成的拒绝文本按 `cached_response` 类型处理，与前一流式分支采用同一路径。
                 custom_llm_provider="cached_response",
+                # 这里在失败回调之后查日志对象，找不到就传 `None`，但包装器构造函数会访问它的 `model_call_details`。
                 logging_obj=_data.get("litellm_logging_obj", None),
             )
+            # 包装完成后，用同一个 `select_data_generator` 构造拒绝提示的 SSE 生成器。
             selected_data_generator = select_data_generator(
+                # 把统一流包装器交给生成器逐块取数据。
                 response=_streaming_response,
+                # 沿用请求的鉴权对象，使流式回调知道该拒绝属于哪个调用方。
                 user_api_key_dict=user_api_key_dict,
+                # 沿用异常的请求数据，流式逻辑据此读取本次请求的设置和上下文。
                 request_data=_data,
+                # 保留原 `request`，供流式处理结束时的清理逻辑使用。
                 request=request,
             )
 
+            # 若前面成功建好流，把拒绝提示作为流式 HTTP 响应返回。
             return StreamingResponse(
+                # 把 SSE 生成器交给框架消费，边迭代边写响应体。
                 selected_data_generator,
+                # 即使响应状态是错误码，响应体仍声明为 SSE，而非普通 JSON 错误。
                 media_type="text/event-stream",
+                # 条件表达式先判断 `e` 有无 `status_code`，有就用它，否则用第三方库 `fastapi.status` 的 HTTP 400 常量。
                 status_code=(e.status_code if hasattr(e, "status_code") else status.HTTP_400_BAD_REQUEST),
             )
+        # `litellm.Usage` 是内部 `litellm.types.utils` 定义的 token 用量模型，这里显式构造输入、输出和总量均为零。
         _usage: Final = litellm.Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+        # 把零用量附到非流式拒绝响应，JSON 中可以包含 `usage` 字段。
         _chat_response.usage = _usage
+        # 直接返回拒绝响应模型；此分支没有像流式分支那样把 HTTP 状态设成 400。
         return _chat_response
+    # 捕获 `try` 中未被前两个分支处理的普通 `Exception`，不是捕获前面 `except` 块里新抛的异常。
     except Exception as e:
+        # `raise` 抛出异常。这里先 `await` 共用错误处理器；当前实现会自己抛出转换后的异常，不返回给外层 `raise`。
+        # 共用处理器调用失败回调并组装响应头，再将错误交还给框架的异常处理流程。
         raise await base_llm_response_processor._handle_llm_api_exception(
+            # 传实际抛出的异常，处理器据其类型和字段生成合适的 HTTP 错误。
             e=e,
+            # 传鉴权身份，让失败回调及错误响应头生成逻辑使用当前请求的身份上下文。
             user_api_key_dict=user_api_key_dict,
+            # 传共享回调对象，让错误处理器能沿用当前代理已配置的失败及响应头回调。
             proxy_logging_obj=proxy_logging_obj,
         )
 

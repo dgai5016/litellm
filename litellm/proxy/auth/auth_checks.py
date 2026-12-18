@@ -929,19 +929,39 @@ def request_skips_budget_checks(route: str, model: str | list[str] | None, llm_r
     return route_skips_budget_checks(route=route) or _is_model_cost_zero(model=model, llm_router=llm_router)
 
 
+# 【作用】调用方身份已经解析，本函数决定这次请求能否通过共享准入检查。
+# 它串起模型权限、预算、路由与资源检查。Support 应用的一次 chat 请求在这里还没调用供应商。
+# 【调用方】`user_api_key_auth.py` 的共享鉴权流程。API key 和 JWT 可复用这些规则。
+# 【结果】通过时返回 `True`，拒绝时抛异常，不用 `False` 表示失败。
+# 【副作用】可能补充请求元数据、记录命中的访问组以及调度预算告警。
+# `async def` 声明协程函数，调用者用 `await` 等它读完外部状态并完成检查。
 async def common_checks(
+    # 已经解析好的请求体字典。比如 `{"model": "support-chat", "messages": [...]}`。
     request_body: dict,
+    # `proxy._types` 的团队记录。`| None` 表示无团队时也能调用，不等于一定拒绝。
     team_object: LiteLLM_TeamTable | None,
+    # `proxy._types` 的网关用户记录，用于个人模型范围及预算等检查。
     user_object: LiteLLM_UserTable | None,
+    # `proxy._types` 的终端用户记录，代表应用背后的用户，与持有 key 的网关用户分开。
     end_user_object: LiteLLM_EndUserTable | None,
+    # 已查出的网关总花费，`None` 表示此处未拿到数值。
     global_proxy_spend: float | None,
+    # 网关的通用配置字典，例如是否要求请求体带 `user`。
     general_settings: dict,
+    # 当前 HTTP 路径，例如 `/v1/chat/completions`。不同路径适用不同规则。
     route: str,
+    # `litellm.router` 的 `Router` 实例，可用于理解模型组和别名，不在这里发模型请求。
     llm_router: Router | None,
+    # `proxy.utils` 的 `ProxyLogging`，为查库和预算告警提供网关侧日志能力。
     proxy_logging_obj: ProxyLogging,
+    # `proxy._types` 的 `UserAPIKeyAuth`，携带已解析的身份和访问范围，不是原始请求头。
     valid_token: UserAPIKeyAuth | None,
+    # 第三方 FastAPI（安装 `fastapi`）提供的 `Request`，保留请求方法、请求头和 URL。
     request: Request,
+    # 默认不主动跳过预算；调用方可为本次请求传 `True`，其他权限检查仍会跑。
     skip_budget_checks: bool = False,
+    # `proxy._types` 的项目缓存记录。没有项目归属时用默认值 `None`。
+    # 签名结尾的 `-> bool` 是返回值类型标注，正常通过时返回 `True`。
     project_object: LiteLLM_ProjectTableCachedObj | None = None,
 ) -> bool:
     """
@@ -964,211 +984,370 @@ async def common_checks(
     10. [OPTIONAL] Organization checks - is user_object.organization_id is set, run these checks
     11. [OPTIONAL] Vector store checks - is the object allowed to access the vector store
     """
+    # 从 LiteLLM 网关入口模块延迟导入：`prisma_client` 查库，`user_api_key_cache` 复用鉴权数据。
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
+    # 用同目录 `auth_utils.get_model_from_request` 统一提取模型，再用于后续权限和定价检查。
+    # 标准库 `typing.Final` 表示不重新绑定变量，不代表对象不可变。值可为单名、多名或 `None`。
     _model: Final[str | list[str] | None] = get_model_from_request(
+        # 把已解析的请求体作为模型信息来源之一，例如读取 JSON 的 `model`。
         request_data=request_body,
+        # 路由不同，模型来源也可能不同，例如 URL 路径中的部署名。
         route=route,
+        # `http_parsing_utils` 的安全读取辅助函数取出请求头，提供解析所需的头信息。
         request_headers=_safe_get_request_headers(request=request),
+        # 同模块的查询参数读取函数提供 URL 问号后面的参数。
         request_query_params=_safe_get_request_query_params(request=request),
+        # 传入 Router，上下文解析可使用网关配置中的模型信息。
         llm_router=llm_router,
+        # 也交出原始请求，让辅助函数按实际路径等请求上下文取值。
         request=request,
+        # 三元表达式在身份存在时取团队 ID，否则传 `None`，不会读空对象的属性。
         team_id=valid_token.team_id if valid_token is not None else None,
     )
 
+    # `or` 短路：调用方已要求跳过就不再判断路由，否则由路由规则决定。
+    # 例如只读模型发现接口通常无需查预算；普通 chat 调用仍需预算检查。
     skip_all_budget_checks: Final = skip_budget_checks or route_skips_budget_checks(route=route)
 
+    # 决定本次是否需要查团队成员记录：既可能用于模型权限，也可能用于成员预算。
     membership_user_id: Final = (
+        # 有身份且需要检查模型或预算时取用户 ID。`bool(_model)` 判断是否有待检查的模型。
         valid_token.user_id if valid_token is not None and (bool(_model) or not skip_all_budget_checks) else None
     )
+    # 标记有足够信息执行查找。即使查不到记录，后续也能知道是否已经查过。
     team_membership_loaded: Final = team_object is not None and membership_user_id is not None
+    # 先取一次成员记录，后续模型和预算检查可以共享结果。
     loaded_team_membership: Final = (
+        # `await` 等本文件的成员查询返回，等待 I/O 时可让事件循环运行其他任务。
         await get_team_membership(
+            # 成员查询的用户维度，身份记录中的网关用户 ID。
             user_id=membership_user_id,
+            # 成员查询的团队维度，用户与团队的组合才定位到具体成员关系。
             team_id=team_object.team_id,
+            # 数据库客户端，作为成员数据的后端来源。
             prisma_client=prisma_client,
+            # 鉴权缓存，查询可复用已加载数据。
             user_api_key_cache=user_api_key_cache,
+            # 传入网关日志对象供查询流程使用。
             proxy_logging_obj=proxy_logging_obj,
         )
+        # 条件表达式先判断团队和用户是否齐备，齐备时才执行上面的查询。
         if team_object is not None and membership_user_id is not None
+        # 没有团队或用户时不查库，成员结果为空。
         else None
     )
 
+    # 按需计算本次请求中缺少计价映射的模型，保存为元组。
     unpriced_models: Final = (
+        # 本文件的辅助函数逐个判断请求中的模型是否缺少成本映射。
         _unpriced_models_in_request(model=_model, llm_router=llm_router)
+        # 只有显式开启无定价拒绝策略，且 `RouteChecks`（`proxy.auth.route_checks`）判为 LLM 路由才检查。
         if litellm.block_requests_for_models_without_pricing and RouteChecks.is_llm_api_route(route=route)
+        # 策略不适用就给空元组 `()`，不会进入拒绝分支。
         else ()
     )
+    # 非空元组在 `if` 中为真，表示至少一个请求模型没通过计价检查。
     if unpriced_models:
+        # 抛出 `proxy._types` 中的 `ProxyException`，中断准入，不继续走供应商。
         raise ProxyException(
+            # 让辅助函数用缺失定价的模型名称生成错误说明。
             message=_unpriced_models_block_message(unpriced_models),
+            # 填入 `proxy._types` 的错误类别，方便调用方区分无定价和一般的访问失败。
             type=ProxyErrorTypes.model_cost_map_missing,
+            # 标记出错的请求参数为 `model`。
             param="model",
+            # `fastapi.status` 提供 HTTP 403 的可读常量，表示拒绝访问。
             code=status.HTTP_403_FORBIDDEN,
         )
 
     # 1. If team is blocked
+    # 只有确实存在团队且 `blocked` 为 `True` 才拦截。`and` 会先判断对象是否存在。
     if team_object is not None and team_object.blocked is True:
+        # 抛异常并在 f-string 中填入团队 ID，让管理员能定位封禁对象。
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
 
     # 2. If team can call model (or key's access_group_ids grant it)
+    # 只有本次有模型且调用方有团队，才检查团队的模型权限。
     if _model and team_object:
+        # `litellm_core_utils.dd_tracing` 的 `tracer` 划出可观测区间。`with` 在离开块时关闭它。
         with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
+            # 把团队检查放进 `try`，让特定类型的拒绝还有机会按访问组规则判定。
             try:
+                # 先按团队的模型配置判断，成功时不需要访问组补充授权。
                 await can_team_access_model(
+                    # 将这一请求解析出的模型名或模型名列表交给检查器。
                     model=_model,
+                    # 用当前团队记录作为模型访问策略的主体。
                     team_object=team_object,
+                    # 将 Router 交给检查器，帮助识别配置中的模型名。
                     llm_router=llm_router,
+                    # 身份存在时取团队别名表，没有身份时不附带别名表。别名可用于归一化公开模型名。
                     team_model_aliases=(valid_token.team_model_aliases if valid_token else None),
+                    # 也传认证阶段使用的 key 模型别名，让权限判断与请求最终指向一致。
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                 )
+            # 只捕获 `ProxyException` 并绑定为 `team_denial`，类似 Swift 的定向 `catch`。
             except ProxyException as team_denial:
+                # 除团队模型访问拒绝外，其它错误都不使用访问组作为后续判断依据。
                 if team_denial.type != ProxyErrorTypes.team_model_access_denied:
+                    # 不带参数的 `raise` 重新抛出当前异常，保留原始错误。
                     raise
+                # 团队模型访问被拒时，再询问 key 所属访问组是否授予了该模型。
                 if not await _key_access_group_grants_model(
+                    # 检查对象仍是这次请求的模型，而不是访问组的全部模型。
                     model=_model,
+                    # 从已认证身份中取 key 关联的访问组配置。
                     valid_token=valid_token,
+                    # 把团队上下文也交给授权判断。
                     team_object=team_object,
+                    # 传入 Router，保留解析模型名所需的上下文。
                     llm_router=llm_router,
+                    # 访问组检查复用前面相同的 key 别名规则。
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+                # 条件在检查结束后取反，只在访问组没有授予权限时进入下面的分支。
                 ):
+                    # 访问组也未授权，保留原先的团队模型拒绝。否则继续后面的准入检查。
                     raise
 
     # 2.2. If team member has per-member model scope, enforce it
+    # 成员级限制需要同时知道模型、团队、身份和用户 ID，缺一就不进入此分支。
     if _model and team_object and valid_token and valid_token.user_id:
+        # 单独记录成员级模型权限检查耗时，和团队级区分。
         with tracer.trace("litellm.proxy.auth.common_checks.check_team_member_model_access"):
+            # 检查团队成员是否受到更细的模型限制。团队整体允许不代表每个成员都允许。
             await _check_team_member_model_access(
+                # 传入用户请求的模型信息。
                 model=_model,
+                # 提供成员关系所在的团队对象。
                 team_object=team_object,
+                # 提供请求的身份，包含用于定位成员的用户 ID。
                 valid_token=valid_token,
+                # 传入 Router，以便辅助函数解析部署与名称。
                 llm_router=llm_router,
+                # 查询需要时可用的数据库客户端。
                 prisma_client=prisma_client,
+                # 查询可复用的鉴权缓存。
                 user_api_key_cache=user_api_key_cache,
+                # 允许辅助函数用网关日志对象记录查询情况。
                 proxy_logging_obj=proxy_logging_obj,
+                # 传入本次已经读取的成员关系，避免重复查询。
                 team_membership=loaded_team_membership,
+                # 用独立布尔值区分「还没查」与「查过但没记录」。
                 team_membership_loaded=team_membership_loaded,
+                # 让成员级检查也按相同的 key 别名解释模型。
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             )
 
     # Require trace id for agent keys when agent has require_trace_id_on_calls_by_agent
+    # 只对带有 `agent_id` 的已解析身份读取对应 Agent 的附加准入配置。
     if valid_token is not None and valid_token.agent_id:
+        # 从 LiteLLM `agent_registry` 延迟导入 `global_agent_registry`，按 ID 查已注册 Agent。
         from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+        # 从 LiteLLM `litellm_pre_call_utils` 导入 `get_chain_id_from_headers`，读取请求链路标识。
         from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers
 
+        # 用已认证身份携带的 ID 找到 Agent 配置，不由此处的请求体指定 Agent。
         agent: Final = global_agent_registry.get_agent_by_id(agent_id=valid_token.agent_id)
+        # 仅在注册表确实找到配置时读取参数。
         if agent is not None:
+            # `or {}` 给空参数一个字典兜底，再用 `.get` 读取可选开关，缺键返回 `None`。
             require_trace_id: Final = (agent.litellm_params or {}).get("require_trace_id_on_calls_by_agent")
+            # 配置要求关联链路时，本次 Agent 请求必须能读到追踪标识。
             if require_trace_id:
+                # 把请求头映射转换成普通字典，符合读取辅助函数的入参形状。
                 headers_dict: Final = dict(request.headers)
+                # 从字典中解析此次请求携带的链路标识。
                 trace_id: Final = get_chain_id_from_headers(headers_dict)
+                # 未取得非空标识时，按坏请求结束当前准入过程。
                 if not trace_id:
+                    # 用统一的代理异常携带可读原因和 HTTP 状态。
                     raise ProxyException(
+                        # 给客户端明确指出必需的 `x-litellm-trace-id` 请求头。
                         message="Requests made with this agent's key must include the x-litellm-trace-id header.",
+                        # 内部错误类型设为请求无效，而不是模型权限拒绝。
                         type=ProxyErrorTypes.bad_request_error,
+                        # 问题在请求头，此处没有指定请求体字段名。
                         param=None,
+                        # 返回对应的 HTTP 400 状态。
                         code=status.HTTP_400_BAD_REQUEST,
                     )
 
+    # 适用时按 Agent 关联的访问组限定可调用模型；无相关身份的请求由辅助函数跳过。
     await _check_agent_access_group_model_access(model=_model, valid_token=valid_token, llm_router=llm_router)
+    # Agent 若代表调用用户发请求，再校验该用户所属团队或个人的模型权限。
     await _check_agent_caller_model_access(
+        # 传入本次请求的模型，检查委托范围时仍检查同一个请求。
         model=_model,
+        # 从已认证上下文识别是否有委托用户，而非另做一次 key 解析。
         valid_token=valid_token,
+        # 提供模型路由与名称映射的上下文。
         llm_router=llm_router,
+        # 传入数据库客户端供团队成员等数据查询。
         prisma_client=prisma_client,
+        # 传入鉴权缓存，允许相关查询复用数据。
         user_api_key_cache=user_api_key_cache,
+        # 提供查询所用的网关日志对象。
         proxy_logging_obj=proxy_logging_obj,
     )
 
     ## 2.1 If user can call model (if personal key)
+    # 没有团队但有用户和请求模型时，改用个人用户的模型权限检查。
     if _model and team_object is None and user_object is not None:
+        # 给个人模型权限检查单独计时，便于定位准入耗时。
         with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
+            # 等待本文件的用户模型授权判断；若拒绝，请求不会走到后面的处理阶段。
             await can_user_call_model(
+                # 检查本次请求中的一个或多个模型。
                 model=_model,
+                # 使用 Router 提供的模型配置上下文。
                 llm_router=llm_router,
+                # 从个人用户记录获取策略，而非团队记录。
                 user_object=user_object,
+                # 保持和团队检查一致的 key 别名处理方式。
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             )
 
     # 1.1 - 2.2 - 3.0.2 - 3.0.3: Project checks (blocked, model access, budget)
+    # 开启项目级检查的追踪区间，它与团队和用户检查分开。
     with tracer.trace("litellm.proxy.auth.common_checks.run_project_checks"):
+        # 项目检查包括封禁、模型授权、硬预算和软预算。没有项目时辅助函数直接返回。
         await _run_project_checks(
+            # 项目记录提供封禁标志、允许模型和预算配置。
             project_object=project_object,
+            # 传入本次解析出的模型，用于比对项目允许的模型范围。
             _model=_model,
+            # 提供 Router，让项目模型检查也能正确解释模型名。
             llm_router=llm_router,
+            # 跳过预算时，项目封禁和模型授权仍照常检查。
             skip_budget_checks=skip_all_budget_checks,
+            # 传当前身份，用于模型别名解析和预算上下文。
             valid_token=valid_token,
+            # 软预算检查可通过日志对象发告警，而不是仅凭超过软线拒绝请求。
             proxy_logging_obj=proxy_logging_obj,
         )
 
     # 2.3 Which model access groups authorized this request
+    # 收集授权此次模型访问的组，写入认证对象供预留与事后记账，并返回组 ID 元组。
     matched_model_access_groups: Final = await stamp_matched_model_access_groups(
+        # 按请求的目标模型寻找匹配组，不是把所有组都记到这次请求上。
         model=_model,
+        # 将命中结果记录到请求范围的身份对象上，后续代码可从同一个对象读取。
         valid_token=valid_token,
+        # 传团队范围供辅助函数收集可能的组。
         team_object=team_object,
+        # 也给出项目范围，不能仅凭团队判断归因。
         project_object=project_object,
+        # 提供模型路由上下文，匹配时按模型解析结果判断。
         llm_router=llm_router,
+        # 给组信息查询提供数据库客户端。
         prisma_client=prisma_client,
+        # 给组信息查询提供鉴权缓存。
         user_api_key_cache=user_api_key_cache,
+        # 把查询日志依赖传给辅助函数。
         proxy_logging_obj=proxy_logging_obj,
+        # 把已得到的成员记录也用于访问组归因。
         team_membership=loaded_team_membership,
+        # 说明是否已查过成员，空记录也有明确语义。
         team_membership_loaded=team_membership_loaded,
     )
 
     # Run before apply_key_tags_pre_auth injects key metadata.tags into request_body.
+    # 在注入可信 key 标签之前检查客户端标签，避免把网关自己的标签误判成客户端传入。
     _reject_clientside_metadata_tags_check(general_settings, request_body, route)
 
     # If this is a free model, skip all budget checks
+    # 只在预算适用时准备并执行下面的预算检查；不影响后面的资源权限。
     if not skip_all_budget_checks:
         # Key metadata.tags are injected into request_body here so the tag budget
         # check can read them; this mutation must run before the gathered checks.
+        # 只有存在已认证身份，才有可从 key 侧补进来的标签信息。
         if valid_token is not None:
+            # 从 LiteLLM `litellm_pre_call_utils` 延迟导入请求设置工具 `LiteLLMProxyRequestSetup`。
             from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
+            # 先为当前端点选好元数据容器，让标签写入和预算读取使用同一位置。
             LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(
+                # 把已有字典传进去就地补充信息，调用后下游继续读同一个请求体。
                 request_data=request_body,
+                # 按端点选择元数据位置，例如 `metadata` 或 `litellm_metadata`。
                 route=route,
             )
 
+            # 在预算校验之前合并 key 配置里的标签，让标签预算检查能读到它们。
             LiteLLMProxyRequestSetup.apply_key_tags_pre_auth(
+                # 标签写入本次请求的元数据，而不是持久化修改 key 配置。
                 request_data=request_body,
+                # 把认证身份当作可信的 key 标签来源。
                 user_api_key_dict=valid_token,
             )
 
+        # 【作用】校验网关用户的个人硬预算。团队 key 是否适用，由网关配置决定。
+        # 【调用方】本函数下面的并发预算批次。该小函数直接读取外层的用户、团队和配置，是个闭包。
+        # 【结果】正常结束无返回值，达到有限额度时抛 `BudgetExceededError`，并另行调度告警检查。
         async def _user_max_budget_check() -> None:
             # 4.1 personal budget
+            # `or` 短路，用户不存在时不读 `max_budget`；没配置额度也无需查花费。
             if user_object is None or user_object.max_budget is None:
+                # 直接退出这一项检查；其它预算检查仍照常执行。
                 return
+            # 用团队对象和团队 ID 判断是不是团队 key，不把所有有用户 ID 的 key 都当成个人 key。
             is_team_key: Final = team_object is not None and team_object.team_id is not None
+            # 团队 key 默认不受个人额度约束，只有配置值严格为 `True` 才在这里检查。
             if is_team_key and general_settings.get("apply_user_budget_to_team_keys") is not True:
+                # 当前规则不适用，结束这一项。
                 return
 
+            # 从网关入口模块延迟导入 `get_current_spend`，统一读取当前花费及处理回退。
             from litellm.proxy.proxy_server import get_current_spend
 
+            # 拿到已确认存在的用户硬额度，既用于读取计数，也用于最后比对。
             user_budget: Final = user_object.max_budget
+            # 等待当前花费读取完成；优先用共享计数而非只用较早加载的用户记录。
             user_spend: Final = await get_current_spend(
+                # f-string 将用户 ID 拼到用户花费计数键中，不同用户命中不同计数。
                 counter_key=f"spend:user:{user_object.user_id}",
+                # 用户记录中的花费是回退值。`or 0.0` 为无值或零值提供数值默认值。
                 fallback_spend=user_object.spend or 0.0,
+                # 提供用户额度，使花费读取流程知道当前检查的上限。
                 max_budget=user_budget,
             )
+            # 构造 `proxy._types` 的 `CallInfo`，把告警判断所需字段打包成一个对象。
             call_info: Final = CallInfo(
+                # 给告警填写刚读取的当前花费。
                 spend=user_spend,
+                # 给告警填写配置的用户预算，以便判断是否达到告警条件。
                 max_budget=user_budget,
+                # 记录用户 ID，用于指明告警对应的主体。
                 user_id=user_object.user_id,
+                # 带上用户邮箱，供告警流程使用，不是本处主动发送邮件。
                 user_email=user_object.user_email,
+                # 用 `proxy._types.Litellm_EntityType` 的用户类别标记告警范围。
                 event_group=Litellm_EntityType.USER,
             )
+            # 标准库 `asyncio.create_task` 调度告警协程，不在本处 `await` 它。
             asyncio.create_task(
+                # 让代理日志对象按预算告警规则处理这份信息，调度本身不代表一定发出告警。
                 proxy_logging_obj.budget_alerts(
+                    # 告警类型属于用户预算，区别于团队和项目告警。
                     type="user_budget",
+                    # 把预算、花费与身份一起交给告警判断。
                     user_info=call_info,
                 )
             )
+            # 标准库 `math.isfinite` 排除无限或 NaN 额度。有限额度下，花费等于上限也会拒绝。
             if math.isfinite(user_budget) and user_spend >= user_budget:
+                # 抛出 LiteLLM 的预算异常，让外层停止这次准入。
                 raise litellm.BudgetExceededError(
+                    # 异常携带实际花费，可与额度对照诊断。
                     current_cost=user_spend,
+                    # 带上触发拒绝的个人额度。
                     max_budget=user_budget,
+                    # 生成包含用户标识、花费和额度的可读错误说明。
                     message=f"ExceededBudget: User={user_object.user_id} over budget. Spend={user_spend}, Budget={user_budget}",
+                    # 枚举的 `.value` 取底层字符串，标明超预算的主体类别。
                     entity_type=Litellm_EntityType.USER.value,
+                    # 进一步提供具体用户 ID，定位是哪条预算被触发。
                     entity_id=user_object.user_id,
                 )
 
@@ -1177,117 +1356,208 @@ async def common_checks(
         # of one sequential await per scope. return_exceptions lets every scope
         # settle, then the first error in scope-priority order propagates exactly
         # as the sequential path raised.
+        # 将适用的预算检查组装成元组。本步先创建协程对象，下面的 `gather` 才一起运行。
         budget_check_coros: Final = tuple(
+            # 生成器表达式逐项产出 `coro`，`tuple` 收集为固定顺序的元组。
             coro
+            # 遍历下列候选项。各项对应不同的预算范围或告警检查。
             for coro in (
+                # 检查团队级总额度，超出配置的硬限额时可拒绝请求。
                 _team_max_budget_check(
+                    # 提供团队的额度和计费主体信息。
                     team_object=team_object,
+                    # 为团队预算告警提供日志对象。
                     proxy_logging_obj=proxy_logging_obj,
+                    # 提供当前身份，为告警补充用户、团队等上下文。
                     valid_token=valid_token,
                 ),
+                # 另查团队配置的独立周期额度，例如日限额和月限额，不只看团队总额度。
                 _team_multi_budget_check(team_object=team_object),
+                # 有认证身份时才查虚拟 key 的周期预算，否则用 `None` 占位，后面过滤。
                 _virtual_key_multi_budget_check(valid_token=valid_token) if valid_token is not None else None,
+                # 安排团队软预算检查，用来告警，与硬预算拒绝分开。
                 _team_soft_budget_check(
+                    # 给软预算检查传团队配置与当前花费等上下文。
                     team_object=team_object,
+                    # 用代理日志对象处理软预算告警。
                     proxy_logging_obj=proxy_logging_obj,
+                    # 给告警附上当前认证身份信息。
                     valid_token=valid_token,
                 ),
+                # 安排组织额度检查，按关联组织的预算约束请求。
                 _organization_max_budget_check(
+                    # 提供认证身份，用于定位相关组织。
                     valid_token=valid_token,
+                    # 同时给出团队上下文，允许从团队获取组织关联信息。
                     team_object=team_object,
+                    # 组织预算资料查询所用的数据库客户端。
                     prisma_client=prisma_client,
+                    # 允许组织查找使用鉴权缓存中的数据。
                     user_api_key_cache=user_api_key_cache,
+                    # 提供查询及预算告警所需的日志对象。
                     proxy_logging_obj=proxy_logging_obj,
                 ),
+                # 安排标签预算检查，按此请求关联的标签分别看额度。
                 _tag_max_budget_check(
+                    # 把已补过标签的请求体传进去，因此前面的写入顺序有意义。
                     request_body=request_body,
+                    # 数据库客户端供标签及对应预算查询使用。
                     prisma_client=prisma_client,
+                    # 鉴权缓存可复用标签相关记录。
                     user_api_key_cache=user_api_key_cache,
+                    # 为标签预算检查传入代理日志对象。
                     proxy_logging_obj=proxy_logging_obj,
+                    # 把当前身份作为标签预算检查的上下文。
                     valid_token=valid_token,
                 ),
+                # 安排模型访问组的额度检查，与团队总额度、模型定价是不同的维度。
                 _model_access_group_max_budget_check(
+                    # 只检查此次真正命中的访问组，不把所有配置组都算进来。
                     matched_model_access_groups=matched_model_access_groups,
+                    # 提供访问组预算的数据来源。
                     prisma_client=prisma_client,
+                    # 提供可复用的鉴权缓存。
                     user_api_key_cache=user_api_key_cache,
                 )
+                # 三元表达式先看命中组是否非空，有组才构造该检查协程。
                 if matched_model_access_groups
+                # 没组就产生 `None`，下面会过滤掉它。
                 else None,
+                # 把刚定义的个人用户硬预算检查放入同一个批次。
                 _user_max_budget_check(),
+                # 安排团队成员维度的预算检查，区别于团队公共预算和用户个人预算。
                 _check_team_member_budget(
+                    # 提供成员关系所在的团队对象。
                     team_object=team_object,
+                    # 提供网关用户对象，供成员预算流程识别主体。
                     user_object=user_object,
+                    # 供成员预算检查使用的认证上下文。
                     valid_token=valid_token,
+                    # 必要时查询成员相关的持久数据。
                     prisma_client=prisma_client,
+                    # 允许成员相关查询复用鉴权缓存。
                     user_api_key_cache=user_api_key_cache,
+                    # 将代理日志对象交给成员预算流程。
                     proxy_logging_obj=proxy_logging_obj,
+                    # 复用开头已经读取的同一份成员记录。
                     team_membership=loaded_team_membership,
+                    # 即便成员记录为空，也告知检查器是否已经查过。
                     team_membership_loaded=team_membership_loaded,
                 ),
+                # 安排终端用户预算检查，路由也传给辅助函数作为适用性上下文。
                 _check_end_user_budget(end_user_obj=end_user_object, route=route)
+                # 终端用户与其预算记录都存在时，才构造这项协程。
                 if end_user_object is not None and end_user_object.litellm_budget_table is not None
+                # 没有预算记录时用 `None` 占位，不安排这项检查。
                 else None,
             )
+            # 从候选项去掉全部 `None`，确保传给 `gather` 的都是可等待对象。
             if coro is not None
         )
 
+        # 记录整个预算批次的耗时，而不是把每个预算串行等待。
         with tracer.trace("litellm.proxy.auth.common_checks.budget_checks"):
+            # `*` 将元组展开为多个位置参数。`gather` 并发执行，按传入顺序返回各项结果。
+            # `return_exceptions=True` 将异常放入结果，让其它预算检查也有机会结束。
             budget_results: Final = await asyncio.gather(*budget_check_coros, return_exceptions=True)
+        # `next(..., None)` 取结果列表里首个异常，没找到就是 `None`。
+        # 这里的「首个」按上面列出的检查顺序，不是按哪个任务最先失败。
         budget_error: Final = next((r for r in budget_results if isinstance(r, BaseException)), None)
+        # 发现任一预算检查失败才进入拒绝路径。
         if budget_error is not None:
+            # 抛出选中的异常，调用方仍看到该范围原有的错误类型。
             raise budget_error
 
+    # 开启 `enforce_user_param` 时，符合条件的非 MCP 模型 POST 请求必须包含 `user` 字段。
     _enforce_user_param_check(general_settings, request, request_body, route)
+    # 按全网关总花费检查全局额度。辅助函数还会判断路由和跳过标记。
     _global_proxy_budget_check(global_proxy_spend, skip_all_budget_checks, route)
+    # 检查请求的护栏修改是否符合团队权限；这里是授权判断，还没对生成内容跑护栏。
     _guardrail_modification_check(_typed_request_body(request_body), team_object)
 
     # 10 [OPTIONAL] Organization RBAC checks
+    # 按用户角色和请求的组织上下文应用组织级 RBAC（基于角色的访问控制）。
     organization_role_based_access_check(user_object=user_object, route=route, request_body=request_body)
 
+    # 【作用】为下面的路由授权提供一个按团队 ID 查组织 ID 的异步回调。
+    # 【结果】查到就返回组织 ID，遇到 HTTP 查询错误则返回 `None`。
     async def _fetch_team_org_id(team_id: str) -> str | None:
+        # 在查询调用周围捕获预期的 HTTP 错误，避免把这类错误当成查到了组织。
         try:
+            # 调用本文件的团队加载函数读取目标团队；不是直接使用认证身份里的团队。
             team: Final = await get_team_object(
+                # 按回调收到的目标团队 ID 查询，而非固定为当前用户所在的团队。
                 team_id=team_id,
+                # 提供团队数据查询的数据库客户端。
                 prisma_client=prisma_client,
+                # 传入鉴权缓存，可能无需重复查库。
                 user_api_key_cache=user_api_key_cache,
+                # 传代理日志对象供团队查询流程记录。
                 proxy_logging_obj=proxy_logging_obj,
             )
+        # 捕获第三方 FastAPI 的 `HTTPException`，其它异常这里不处理。
         except HTTPException:
+            # 用 `None` 表示这次无法解析组织，由上层用原请求体继续判定。
             return None
+        # 拿到团队记录后，返回其中的组织 ID；团队也可能没有组织。
         return team.organization_id
 
+    # 调用同目录 `auth_checks_organization` 的辅助函数，为路由权限检查补充组织上下文。
+    # 需要补充时返回一份新字典，不适用时可以原样返回。模型请求继续用原 `request_body`。
     request_body_for_route_check: Final = await add_team_org_context_to_request_body(
+        # 用实际请求路径判定是否属于需要组织上下文的团队路由。
         route=route,
+        # 提供原请求体，让辅助函数读取已传的组织 ID 或目标团队 ID。
         request_body=request_body,
+        # 传入上面的函数对象，不带括号。是否调用由辅助函数按具体路由决定。
         fetch_team_org_id=_fetch_team_org_id,
+        # 用 `auth_utils` 的辅助函数取路由模板，模板可带 `{team_id}` 而非具体 ID。
         route_template=get_request_route_template(request),
     )
 
+    # 运行本文件的路由权限判定。拒绝时它直接抛异常，下面并未再用返回值写 `if`。
     _is_route_allowed: Final = _is_api_route_allowed(
+        # 传当前请求路径，判断身份能否访问该端点。
         route=route,
+        # 传原始请求对象，保留路由判定所需的 HTTP 上下文。
         request=request,
+        # 只在路由权限检查中使用已补充组织上下文的请求体。
         request_data=request_body_for_route_check,
+        # 传通过解析的 token 身份，供路由权限规则读取。
         valid_token=valid_token,
+        # 传网关用户记录，供规则判断角色与相关权限。
         user_obj=user_object,
     )
 
     # 11. [OPTIONAL] Vector store checks - is the object allowed to access the vector store
+    # 为向量库资源权限检查单独计时。
     with tracer.trace("litellm.proxy.auth.common_checks.vector_store_access_check"):
+        # 当请求实际引用向量库且配置可用时，校验 key、团队或组织的对象权限。
         await vector_store_access_check(
+            # 辅助函数从原请求和工具配置识别要使用的向量库。
             request_body=request_body,
+            # 提供团队对象，用于应用团队级资源权限。
             team_object=team_object,
+            # 提供 key 和组织等已解析身份，供各级权限判断使用。
             valid_token=valid_token,
         )
 
     # 12. [OPTIONAL] Tool allowlist - key/team allowed_tools (no DB in hot path)
+    # 给工具允许名单检查单独建立追踪区间。
     with tracer.trace("litellm.proxy.auth.common_checks.check_tools_allowlist"):
+        # 在适用端点上按 key 或团队的 `allowed_tools` 过滤工具名，读取认证元数据而不是查库。
         await check_tools_allowlist(
+            # 从请求体提取本次声明的工具，不是在这里执行工具。
             request_body=request_body,
+            # 通过认证信息读取 key 和团队元数据，有非空 key 名单时优先使用它。
             valid_token=valid_token,
+            # 团队对象也随调用传入。该快照的函数体从 `valid_token.team_metadata` 取团队名单。
             team_object=team_object,
+            # 用路由判断是否需要检查工具，以及按哪种请求格式解析工具名。
             route=route,
         )
 
+    # 所有适用检查都未抛错才到这里。返回 `True` 表示共享准入检查通过，不代表模型已执行。
     return True
 
 

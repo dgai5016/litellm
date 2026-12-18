@@ -2514,63 +2514,152 @@ class ProxyBaseLLMRequestProcessing:
             on_late_failure=_audit_late_failure,
         )
 
+    # 【作用】处理一次模型请求的核心流程：调用前准备，把请求路由给供应商，再按流式和非流式两条路径分别收尾。
+    # chat、responses 等接口共用它。课程 1.1 说的“通用请求处理”就是这个方法。
+    # 【调用方】同类的 `base_process_llm_request`，它在外面又包了一层 `open_sse_before_first_byte`。
+    # 包一层的用途：符合 SSE 条件且已配置间隔时，上游迟迟未返回也能给客户端发保活注释。
+    # 【入参】`self.data` 是解析后的请求体，例如 `{"model": "support-chat", "messages": [...]}`。
+    # `messages` 可包含 `{"role": "user", "content": "客户问退款怎么处理"}`。其余参数在下面逐行说明。
+    # 【返回】处理后的回答对象，或提前返回 `Response`、`StreamingResponse` 等不同类型的对象。
+    # 返回标注 `Any` 来自标准库 `typing`，这里不在类型检查时限定具体的响应类型。
+    # 【异常】钩子拦截和供应商错误可能向外抛出。流式首块的某些错误会直接构造 JSON 错误响应。
+    # 语法：缩进 4 格说明它是类的实例方法，和上一个方法平级，不是嵌套在别的函数里的函数。
+    # `async def` 定义协程函数，第一个参数 `self` 指向当前这个 `ProxyBaseLLMRequestProcessing` 实例。
     async def _process_llm_request(
+        # `self`：当前这个处理对象。创建它时传入的请求体保存在 `self.data` 里。
         self,
+        # `request`：FastAPI 的原始 HTTP 请求对象，类型 `Request` 来自第三方库 fastapi。
+        # 这里用它的 `headers` 和 `scope`。
         request: Request,
+        # `fastapi_response`：接口函数的那个空 `Response` 对象（fastapi）。本方法在末尾把 `x-litellm-*` 响应头写进它。
         fastapi_response: Response,
+        # `user_api_key_dict`：调用方的身份信息，类型 `UserAPIKeyAuth` 是 litellm 内部的 Pydantic 模型。
+        # 它定义在 litellm.proxy._types，由 key 的信息校验并构造出来，类似遵循 `Codable` 的 struct。
+        # 后面算响应头时，要用它里面这把 key 的额度和已花费金额。
         user_api_key_dict: UserAPIKeyAuth,
+        # `route_type`：这条请求走哪条处理路径的名字，例如 `"acompletion"` 是 chat，`"aresponses"` 是 Responses API。
+        # `ProxyRouteType` 是本文件里定义的类型别名，是一组允许的字符串字面量（`Literal`）。
         route_type: ProxyRouteType,
+        # `proxy_logging_obj`：网关的日志与钩子管理器，类型 `ProxyLogging` 是 litellm 内部的类。
+        # 它定义在 litellm.proxy.utils，调用前、调用中、调用后的各种钩子都通过它触发。
         proxy_logging_obj: ProxyLogging,
+        # `general_settings`：网关配置里 `general_settings` 那一段。
+        # 类型标注 `dict[str, object]` 表示键是字符串、值类型不限的字典。
+        # 这里直接读 `cancel_on_disconnect`，还会把整份配置交给调用前准备和流式响应构造器。
         general_settings: dict[str, object],
+        # `proxy_config`：litellm 内部 `litellm.proxy.proxy_server.ProxyConfig` 的实例。
+        # 准备阶段可用它查 key 和 team 的 Router 设置。
         proxy_config: ProxyConfig,
+        # `select_data_generator`：可选的回调参数。传了的话，流式响应用它把模型的流包装成 SSE 数据生成器。
+        # 标准库 `collections.abc` 的 `Callable` 描述可调用对象。此处 `...` 不限制它的签名。
+        # `| None` 表示也可以不用回调。`object` 则是对返回值的宽泛标注。
+        # `= None` 是默认值，调用方可以不传。
         select_data_generator: Callable[..., object] | None = None,
+        # `llm_router`：Router 对象，`Router` 来自 litellm.router（litellm 内部）。没有配置模型列表时是 `None`。
+        # 课程里“Router 为每个请求选择一个部署”就是它在做。
         llm_router: Router | None = None,
+        # `model`：URL 路径里带的模型名，例如课程里 Support 应用请求的 `support-chat`。不是从路径来时是 `None`。
         model: str | None = None,
+        # `user_model`：服务启动时可设置的模型名。准备阶段把它作为 `completion_model` 之后的模型候选。
         user_model: str | None = None,
+        # `user_temperature`：服务启动时可设置的温度。准备阶段在它为真值时会覆盖请求体里的 `temperature`。
         user_temperature: float | None = None,
+        # `user_request_timeout`：服务侧超时设置，单位秒。为真值时会写入请求体的 `request_timeout`。
         user_request_timeout: float | None = None,
+        # `user_max_tokens`：服务侧最大输出 token 数。为真值时会写入请求体的 `max_tokens`。
         user_max_tokens: int | None = None,
+        # `user_api_base`：服务侧供应商接口基址。为真值时会写入请求体的 `api_base`。
         user_api_base: str | None = None,
+        # `version`：网关的 litellm 版本号，会交给准备阶段，并用于生成 `x-litellm-version` 响应头。
         version: str | None = None,
+        # `is_streaming_request`：调用方额外给的“这是流式请求”标记。
+        # 有的接口不靠请求体的 `stream` 字段判断，而是直接告诉这里。
         is_streaming_request: bool | None = False,
+        # `contents`：可选的内容列表，多模态类接口会用到。传了的话下面会写进 `self.data["contents"]`。
         contents: list[object] | None = None,  # Add contents parameter
+        # `skip_pre_call_logic`：为 `True` 时跳过调用前准备，直接用请求体里已有的日志对象。
+        # 调用方必须保证前面已经做过准备。
+        # 带默认值的参数可以省略。没有写 `*` 限制，所以既能按位置传，也能用 `参数名=值` 传。
         skip_pre_call_logic: bool = False,
     ) -> Any:
         """
         Common request processing logic for both chat completions and responses API endpoints
         """
+        # 记下客户端请求的模型名，后面写回响应的 `model` 字段时用它。课程里就是 `support-chat`。
+        # `get_client_requested_model` 是 litellm 内部函数，定义在 litellm.proxy.common_utils.http_parsing_utils。
+        # 它读取鉴权阶段记在 `request.scope` 里的模型名，没有时返回 `None`。
+        # `Final` 来自标准库 `typing`，表示变量不应重新赋值，类似 Swift 的 `let`。
+        # `A or B`：`A` 是假值（这里是 `None` 或空字符串）时才求值并取 `B`。
+        # 所以鉴权阶段没记下模型名时，退回到请求体里的 `model`。
         client_model: Final = get_client_requested_model(request) or self.data.get("model")
+        # 保证类型：`client_model` 是字符串就原样保留，否则当成没有（`None`）。
+        # `X if 条件 else Y` 是条件表达式，条件为真取 `X`，否则取 `Y`。`Final[str | None]` 是带具体类型的 `Final` 标注。
         requested_model_from_client: Final[str | None] = client_model if isinstance(client_model, str) else None
+        # 启用 DEBUG 时记录请求体。序列化后的文本超过长度阈值时，只记长度、阈值和字段名。
         self._debug_log_request_payload()
 
+        # 分支一：调用方声明“调用前准备已经做过了”。这时不再重做准备，只把现成的日志对象取出来。
         if skip_pre_call_logic:
+            # 从请求体里取出之前准备阶段存进去的日志对象，准备阶段把它写在了 `data["litellm_logging_obj"]` 里。
+            # 它是 `Logging` 类的实例，定义在 litellm.litellm_core_utils.litellm_logging。
+            # 它记录这次调用的参数、耗时和花费。
             logging_obj = self.data.get("litellm_logging_obj")
+            # 防御性检查：说了跳过准备，却找不到日志对象，说明调用方用错了参数。
             if logging_obj is None:
+                # 抛出 `ValueError`，它是 Python 内置异常，表示参数值不合法。
+                # `raise` 会立刻结束本方法，异常一路向上传，请求以错误返回。
+                # 下面两行是错误信息，写在相邻的两个字符串字面量里，Python 会把相邻的字符串自动拼成一个。
                 raise ValueError(
+                    # 错误信息前半段：`skip_pre_call_logic=True` 要求 `data` 里已经设置了 `litellm_logging_obj`。
                     "skip_pre_call_logic=True requires litellm_logging_obj to be set in data. "
+                    # 错误信息后半段：使用这个参数之前，必须已经调用过 `common_processing_pre_call_logic`。
+                    # 它就是做调用前准备的函数。
                     "Ensure common_processing_pre_call_logic was called before using this parameter."
                 )
+        # 分支二（正常情况）：现场做调用前准备。课程 1.4 说的“通用准备”指的就是这个函数。
+        # 它负责解析模型、补上默认参数、创建日志对象。
         else:
+            # 做调用前准备，返回两个值并分别赋给 `self.data` 和 `logging_obj`。逗号赋值是元组解包，左边按位置各接一个。
+            # `_pre_call_with_fallbacks` 是同类的方法，内部调用 `common_processing_pre_call_logic`。
+            # 撞上本地限流且允许 fallback 时，它按配置依次尝试备用模型，直到有一个通过准备。
             self.data, logging_obj = await self._pre_call_with_fallbacks(
+                # 把原始请求对象传下去，准备阶段从里面读请求头等信息。
                 request=request,
+                # 网关的一般设置。
                 general_settings=general_settings,
+                # 日志与钩子管理器，准备阶段要通过它触发 `pre_call` 钩子。
                 proxy_logging_obj=proxy_logging_obj,
+                # 调用方身份，供准备阶段读取 key 的模型别名，执行调用前检查并交给钩子。
                 user_api_key_dict=user_api_key_dict,
+                # litellm 版本号。
                 version=version,
+                # 网关配置对象。
                 proxy_config=proxy_config,
+                # 配置里的默认模型。
                 user_model=user_model,
+                # 配置里的默认温度。
                 user_temperature=user_temperature,
+                # 配置里的默认超时时间。
                 user_request_timeout=user_request_timeout,
+                # 配置里的默认最大输出 token 数。
                 user_max_tokens=user_max_tokens,
+                # 配置里的默认接口地址。
                 user_api_base=user_api_base,
+                # URL 路径里的模型名。
                 model=model,
+                # 处理路径的名字。
                 route_type=route_type,
+                # Router，准备阶段查模型信息时用。
                 llm_router=llm_router,
             )
 
         # Defer async logging when post-call guardrails are configured so the
         # StandardLoggingPayload is built after guardrails write to metadata.
         # Cache the result to avoid scanning litellm.callbacks twice.
+        # 判断有没有配置 `post_call` 护栏，也就是在回答生成之后才运行的检查。
+        # 有的话，写花费日志要推迟到护栏跑完，这样日志里才有护栏的结果。
+        # `_has_post_call_guardrails` 是同类的静态方法。
+        # 它查 `litellm` 包的 `callbacks`，只把显式注册 `post_call` 的 `CustomGuardrail` 算进去。
         _post_call_guardrails_active: Final = self._has_post_call_guardrails()
 
         # Non-streaming: defer the create_task in wrapper_async so the
@@ -2583,106 +2672,226 @@ class ProxyBaseLLMRequestProcessing:
         # so _enqueue_deferred_logging is never stored — the finally
         # block is a no-op.  The CSW path handles this correctly via
         # _on_deferred_stream_complete, which fires its own logging.
+        # 只针对“配置了调用后护栏的非流式请求”：打开日志对象的延迟开关。
+        # `A and not B`：`A` 为真并且 `B` 为假时成立。右边的条件在下一行才写完。
         if _post_call_guardrails_active and not self._is_streaming_request(
+            # 传入请求体。`_is_streaming_request` 是同类的方法，会看里面的 `stream` 字段是不是 `True`。
             data=self.data, is_streaming_request=is_streaming_request
+        # 同时传入调用方给的流式标记，两者任一为真就算流式请求。
         ):
+            # 打开延迟开关。SDK 调供应商成功后，本来会立刻把成功日志丢到后台执行。
+            # 看到这个开关后，它改为把那项后台工作暂存在日志对象上，等下面护栏跑完再触发。
+            # 流式请求不打开它：流式的日志要等整个流结束才写，走的是另一套机制。
+            # 那套机制见下面 `_arm_deferred_stream_dispatch` 那里。
             logging_obj._defer_async_logging = True
 
+        # 准备一个空列表，存放要并发执行的任务。下面会放进去两个：调用中钩子和供应商请求。
+        # `asyncio.create_task` 是 Python 标准库 `asyncio` 的函数。
+        # 它把协程包装成 Task 交给事件循环，当前代码不用停下来等它。
         tasks: Final = []
         # Start the moderation check (during_call_hook) as early as possible
         # This gives it a head start to mask/validate input while the proxy handles routing
+        # 把“调用中钩子”的任务放进列表。默认调度下，事件循环在当前协程让出控制权后才有机会执行它。
+        # `list.append(x)` 把 `x` 加到列表末尾。右括号在下面，括号里的内容跨了多行。
         tasks.append(
+            # 见上面关于 `asyncio.create_task` 的说明。这里没有 `await`，所以不会等钩子跑完。
             asyncio.create_task(
+                # 调用中钩子，定义在 litellm/proxy/utils.py 的 `ProxyLogging.during_call_hook`。
+                # 它并发执行适用于本请求的调用中护栏和旧版审核回调，例如对输入做审核。回调的异常会向外传播。
+                # 它是课程说的“调用中钩子与供应商工作并发运行”的一半，另一半是下面的供应商请求。
                 proxy_logging_obj.during_call_hook(
+                    # 传同一份请求字典。钩子可就地修改它，不过与发往供应商的任务并发，不能假定修改一定先完成。
                     data=self.data,
+                    # 调用方身份，护栏按 key 或团队决定自己是否生效。
                     user_api_key_dict=user_api_key_dict,
+                    # 把处理路径的名字作为调用类型传给护栏。
                     call_type=route_type,
                 )
             )
         )
 
         # Pass contents if provided
+        # 调用方传了 `contents` 才进入。`if x` 把 `x` 当布尔值用，`None` 和空列表都算假。
         if contents:
+            # 把非空 `contents` 并入路由输入，供支持该字段的调用路径读取。
             self.data["contents"] = contents
 
         ### ROUTE THE REQUEST ###
         # Do not change this - it should be a constant time fetch - ALWAYS
+        # 路由分发：根据请求选出该走的路径，拿到“供应商请求”本身。课程 1.1 的“路由分发”说的就是它。
+        # `route_request` 定义在 litellm/proxy/route_llm_request.py。按那边签名上的注释，返回值是一个还没有执行的协程。
+        # 也就是说这里拿到的是“准备好的供应商请求”，真正发请求要等下面把它放进任务里执行。
+        # `await` 在这里等的是分发这个动作本身，不是供应商的回答。
         llm_call: Final = await route_request(
+            # 请求体，分发时按里面的 `model` 等字段选路径。
             data=self.data,
+            # 处理路径的名字，决定调用 router 的哪个方法。
             route_type=route_type,
+            # Router，有它就经 router 发请求，没有就直接调用 SDK。
             llm_router=llm_router,
+            # 配置里的默认模型。
             user_model=user_model,
+            # 调用方身份。
             user_api_key_dict=user_api_key_dict,
         )
+        # 把供应商调用调度成 Task。此时它和上面的钩子都可运行，无需先等待钩子结束。
+        # 这就是课程说的“调用中钩子与供应商工作并发运行”发生的位置。
+        # `with_proxy_compaction_executor` 是 litellm 内部函数，定义在 litellm.proxy.native_compaction。
+        # 它把供应商协程放进一个上下文里执行。
+        # 在这个上下文里，内部逻辑如果要做“原生上下文压缩”能取到专用回调。
+        # 它内部最后是 `return await call`，所以拿到的仍是供应商的回答。
         llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
+        # 把供应商请求的任务也放进列表。现在列表里有两个任务，调用中钩子在前，供应商请求在后，下面按这个顺序取结果。
         tasks.append(llm_call_task)
 
+        # `asyncio.gather(*tasks)` 等列表里的任务全部完成，结果按传入顺序组成一个列表。
+        # 传入的是 Task，所以 `gather` 立刻返回一个可以 `await` 的 Future，这里先不等，留到下面的 `try` 里再等。
+        # `*tasks` 里的 `*` 是解包：把列表拆成一个个位置参数，相当于 `gather(tasks[0], tasks[1])`。
         llm_responses: Final = asyncio.gather(*tasks)  # run the moderation check in parallel to the actual llm api call
 
+        # 开始一段可能失败的等待。无论成功还是失败，`finally` 里的清理都必须执行。
         try:
+            # 如果配置里打开了 `cancel_on_disconnect`：客户端中途断开时要取消供应商请求，下面走带断线监听的等法。
+            # `dict.get(键, 默认值)`：键不存在时返回默认值，这里是 `False`。
             if general_settings.get("cancel_on_disconnect", False):
+                # `_await_llm_call_cancelling_on_disconnect` 是本文件里的函数：另起一个任务监听客户端是否断开。
+                # 监听到断开时取消收集两个任务的 Future，并把这次取消转换成状态码 499 的 HTTP 异常。
                 responses = await _await_llm_call_cancelling_on_disconnect(request, llm_responses)
+            # 没打开断线取消时，直接等两个任务都完成。
             else:
+                # 挂起当前协程而非阻塞线程。两项任务都成功后才拿到结果。
+                # 结果是一个列表：第 0 个是钩子的返回值，第 1 个是供应商的回答。
+                # 两个任务里任何一个抛了异常，例如调用中钩子拦截了请求，这一行就会抛出，不会走到下面。
                 responses = await llm_responses
+        # `finally` 块无论有没有异常都会执行，用来收尾。
         finally:
+            # 调用本文件的清理函数，取消未完成任务再等待它们收尾，忽略清理遇到的取消和普通异常。
+            # 正常结束时两个任务都已完成，这里什么都不做。
             await _cancel_pending_gather_tasks(tasks)
 
+        # 取出供应商的回答。课程里 Support 应用要显示的回答就在这个对象里。
+        # 它是 SDK 统一后的响应对象，例如 `ModelResponse`。
         response = responses[1]
 
+        # 先做一个“没有出错”的标记。下面的处理出错时会把它改成 `True`，`finally` 块里据此决定要不要补写日志。
+        # 它没有用 `Final` 标注，因为之后要被重新赋值。
         _exception_raised = False
+        # 下面是“拿到回答之后的处理”：整理回答上的元数据，流式就提前返回，非流式跑调用后钩子。
+        # 遇到普通异常会设置标记并原样抛出。清理根据标记决定日志如何收尾。
         try:
+            # 取出回答上挂着的内部元数据 `_hidden_params`：服务这次请求的部署 id、接口地址、缓存 key、本次花费等。
+            # 这些是内部字段，不直接作为公开 JSON 返回，但其中一部分会被挑出来生成响应头。
+            # `get_hidden_params_dict` 来自 litellm.router_utils.add_retry_fallback_headers，是 litellm 内部函数。
+            # 回答是 dict 就读它的 `_hidden_params` 键，否则读同名属性，统一返回 dict。
             hidden_params = get_hidden_params_dict(response)
+            # 找出是哪个部署服务了这次请求，得到它的 id。
+            # `_get_model_id_from_response` 是同类的静态方法。
+            # 它优先读元数据里的 `model_id`，没有就退回到请求体 `litellm_metadata` 里的 `model_info.id`。
             model_id: Final = self._get_model_id_from_response(hidden_params, self.data)
 
+            # 一次取出三个值并分别赋给三个变量，这叫元组解包。小括号跨了三行，到下面 `)` 结束。
             cache_key, api_base, response_cost = (
+                # 取响应上记录的缓存 key，例如命中缓存时写入的标识。`or ""` 将假值转为空字符串。
                 hidden_params.get("cache_key", None) or "",
+                # 实际请求的供应商接口地址，没有就是空字符串。
                 hidden_params.get("api_base", None) or "",
+                # 取本次调用花费。缺失时用空字符串，`or ""` 也会把数值 `0.0` 转成空字符串。
                 hidden_params.get("response_cost", None) or "",
             )
+            # 再一次元组解包，这次取两个值。
             fastest_response_batch_completion, additional_headers = (
+                # 批量竞速返回暂存的标记。Router 选到获胜结果时将它设为 `True`，缺失时为 `None`。
                 hidden_params.get("fastest_response_batch_completion", None),
+                # 从内部元数据取扩展响应头，也可能包含路由附上的 fallback 计数。假值统一用空字典。
                 hidden_params.get("additional_headers", {}) or {},
             )
 
             # Post Call Processing
+            # 有 Router 才能查部署记录。没配置模型列表时 `llm_router` 是 `None`，跳过。
             if llm_router is not None:
+                # 按部署 id 查出这个部署的完整配置，写进请求体。后面写日志时要记下“请求发给了哪个部署”。
+                # `Router.get_deployment` 定义在 litellm/router.py，内部用 id 到下标的映射，一次就能查到。
                 self.data["deployment"] = llm_router.get_deployment(model_id=model_id)
+            # 后台把这次调用的状态更新为“成功”，不等待它完成。
+            # 只有配置了 Slack 告警时它才有实际动作：把状态写进缓存，供告警逻辑判断有没有请求卡住。
             asyncio.create_task(
+                # `update_request_status` 定义在 litellm/proxy/utils.py 的 `ProxyLogging` 里。
                 proxy_logging_obj.update_request_status(
+                    # 准备阶段登记的调用 ID。它可能沿用合法的请求头值，用于定位本次调用的缓存状态。
                     litellm_call_id=self.data.get("litellm_call_id", ""),
+                    # 状态值，固定是 `"success"`。
                     status="success",
                 )
             )
+            # 流式分支的入口：请求要求流式，或者供应商返回的本身就是一个流，就走这里。
             if self._is_streaming_request(
+                # 传入请求体，方法里检查它的 `stream` 字段。
                 data=self.data, is_streaming_request=is_streaming_request
+            # `or` 的右边：即使请求没要流式，只要回答对象是异步生成器，也按流式处理。
+            # 同类方法使用标准库 `inspect.isasyncgen` 和异步迭代器类型判断，能识别自定义的流包装对象。
             ) or self._is_streaming_response(response):  # use generate_responses to stream responses
+                # 先声明“最终要发给客户端的流”并置为空。
+                # 三种流式路径里谁拿到了生成器谁给它赋值，最后统一判断它是不是 `None`。
+                # 类型标注读作“产出 `str` 的异步生成器，或者 `None`”。`AsyncGenerator` 来自标准库 `collections.abc`。
                 selected_data_generator: AsyncGenerator[str, None] | None = None
                 # Call response headers hook for streaming success
+                # 给各个回调一个机会追加响应头。`post_call_response_headers_hook` 定义在 litellm/proxy/utils.py。
+                # 它把所有回调返回的头合并成一个 dict，没有回调返回头就是空 dict。
                 stream_callback_headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
+                    # 请求体，回调按它决定加什么头。
                     data=self.data,
+                    # 调用方身份。
                     user_api_key_dict=user_api_key_dict,
+                    # 供应商的回答。
                     response=response,
+                    # 原始请求头。`request.headers` 是只读的多值对象，`dict(...)` 把它转成普通字典。
                     request_headers=dict(request.headers),
                 )
+                # 生成流式响应要带的 `x-litellm-*` 响应头：调用 id、部署 id、接口地址、花费。
+                # 还包括这把 key 的额度和已花费金额等。
+                # `_stream_response_headers` 是同类的方法：用 `get_custom_headers` 组装头。
+                # 再并入回调给的头，包成只读映射。
                 custom_headers: Final = self._stream_response_headers(
+                    # 回答上的内部元数据，头的数值大多来自这里。
                     hidden_params=hidden_params,
+                    # 调用方身份，取额度和已花费金额。
                     user_api_key_dict=user_api_key_dict,
+                    # 日志对象，取调用 id。
                     logging_obj=logging_obj,
+                    # litellm 版本号。
                     version=version,
+                    # 回调给的头。没有时用标准库 `types.MappingProxyType` 把空字典包装成只读映射。
                     callback_headers=stream_callback_headers or MappingProxyType({}),
                 )
 
+                # 【作用】重新算一遍流式响应头。
+                # 流式回答在第一个分块到来之前可能发生 fallback 换了部署，头的数值要按新部署重新生成。
+                # 【调用方】下面的 `create_response`，它在缓冲完第一个分块后调用。
+                # 这是定义在方法里面的函数，可以直接使用外面的 `response`、`hidden_params` 等变量。
+                # 【返回】一个从头名到头值的映射。
+                # `Mapping` 来自标准库 `collections.abc`，是 dict 这类键值映射的抽象类型。
+                # 小括号里是空的，表示没有参数。
                 async def refresh_stream_headers() -> Mapping[str, str]:
                     """`custom_headers` rebuilt for whichever deployment served the stream."""
+                    # 调用和上面一样的方法，只有元数据的来源不同，见下一个参数。
                     return self._stream_response_headers(
+                        # 用括号包住一个条件表达式，跨了 4 行。下面依次是条件为真时的值、判断条件、条件为假时的值。
                         hidden_params=(
+                            # 条件为真时取的值：从回答对象上重新读取元数据，反映换过的部署。
                             get_hidden_params_dict(response)
+                            # 只有 `fallback_headers_adopted` 为真值时才换用新元数据，表示对象已经采用备用流的头信息。
+                            # `getattr(对象, 属性名, 默认值)` 读取属性，属性不存在时返回默认值，不报错。
                             if getattr(response, "fallback_headers_adopted", False)
+                            # 条件为假时仍用一开始取出的那份元数据。
                             else hidden_params
                         ),
+                        # 调用方身份，和上面一致。
                         user_api_key_dict=user_api_key_dict,
+                        # 日志对象。
                         logging_obj=logging_obj,
+                        # litellm 版本号。
                         version=version,
+                        # 回调给的头，处理方式与上面相同。
                         callback_headers=stream_callback_headers or MappingProxyType({}),
                     )
 
@@ -2690,126 +2899,226 @@ class ProxyBaseLLMRequestProcessing:
                 # streaming generators. Pre-call processing can rewrite `self.data["model"]` for
                 # aliasing/routing, but the OpenAI-compatible response `model` field should reflect
                 # what the client sent.
+                # 客户端请求时有模型名才进入。空字符串和 `None` 都算假。
                 if requested_model_from_client:
+                    # 把客户端请求的原始模型名另外存一份。
+                    # 前面的准备阶段可能为了别名和路由改写过 `self.data["model"]`。
+                    # 下游流生成器可用它回写对客户端可见的 `model`，具体是否回写由对应的生成器决定。
                     self.data["_litellm_client_requested_model"] = requested_model_from_client
 
+                # 有调用后护栏时，流式的成功日志要等整个流结束、护栏检查完再写，否则日志里没有护栏的结果。
                 if _post_call_guardrails_active:
+                    # `_arm_deferred_stream_dispatch` 是同类的方法。
+                    # 它给 SDK 流包装器或支持的 Anthropic、Responses 流挂结束回调，裸透传流不挂这个回调。
+                    # 流的最后一段处理完时，由 `ProxyLogging._fire_deferred_stream_logging` 触发它去写日志。
                     self._arm_deferred_stream_dispatch(
+                        # 供应商的回答，也就是那个流。
                         response=response,
+                        # 处理路径的名字，方法内部按它区分不同的流类型。
                         route_type=route_type,
+                        # 调用方身份。
                         user_api_key_dict=user_api_key_dict,
+                        # 日志对象，闭包就挂在它上面。
                         logging_obj=logging_obj,
                     )
 
+                # 第一种流式路径：通用模型透传。响应可能是供应商协议的原始字节，例如 Bedrock 事件流。
                 if route_type == "allm_passthrough_route":
+                    # 尝试从上游响应对象读取 HTTP 头。只有异步迭代器而没有 `headers` 属性时得到 `None`。
                     upstream_response_headers: Final = getattr(response, "headers", None)
+                    # 决定最终透传哪些头。括号允许把这条条件表达式拆成多行。
                     streaming_headers: Final = (
+                        # 合并上游和网关的头。此方法会过滤上游的 `connection`、`set-cookie` 等头，同名键用网关值覆盖。
                         ProxyBaseLLMRequestProcessing._merge_passthrough_streaming_headers(
+                            # 上游服务实际返回的头，作为转发头的来源。
                             response_headers=upstream_response_headers,
+                            # 网关刚生成的头，包括调用 ID 和响应头钩子补充的字段。
                             custom_headers=custom_headers,
                         )
+                        # 只有上游响应带 `headers` 时才调用合并方法，空字典也算提供了头。
                         if upstream_response_headers is not None
+                        # 裸迭代器没有自己的头，直接使用之前生成的网关头。
                         else custom_headers
                     )
 
                     # Check if response is an async generator
+                    # 检查对象本身是不是异步生成器或异步迭代器。这里不单信客户端传的流式标记。
                     if self._is_streaming_response(response):
+                        # 这层分支另外检查协程对象。普通协程本身并不会通过前面的异步迭代器检测。
                         if asyncio.iscoroutine(response):
+                            # 如果走到这一支，就先等待协程，拿到它返回的迭代对象。
                             generator = await response
+                        # 通常上游已经交回异步迭代器，可以直接消费。
                         else:
+                            # 保存迭代器作为响应体来源。这里取对象本身，不会读取第一个分块。
                             generator = response
 
+                        # 只有下面两个条件都满足，才整段缓冲原本可以逐块发给客户端的流。
                         if (
+                            # 先检查这次请求实际是否有调用后护栏。只在全局注册而未对本请求启用的护栏不算。
                             self._has_post_call_guardrails_for_passthrough()
+                            # 再按供应商和端点检查是否有可改写事件帧的处理器。没有时继续直传，不等整个流结束。
                             and self._passthrough_endpoint_has_stream_guardrail_handler()
+                        # 条件在此结束。`and` 会短路，第一项不成立就不检查后面的处理器。
                         ):
+                            # `[chunk async for chunk in generator]` 从异步迭代器收齐分块，过程中可以挂起等待。
+                            # `b"".join(...)` 用空字节串连接各块，例如 `b'ab'` 和 `b'cd'` 连成 `b'abcd'`。
                             body_bytes: Final = b"".join([chunk async for chunk in generator])
+                            # 调用同类的透传流处理方法，等待它把已读完的字节交给对应供应商处理器改写。
                             modified_bytes: Final = await self._handle_event_stream_allm_passthrough_route(
+                                # 完整上游事件流的字节串，由处理器按供应商的帧格式读取。
                                 body_bytes=body_bytes,
+                                # 网关的钩子管理器，事件流处理器借它运行输出处理。
                                 proxy_logging_obj=proxy_logging_obj,
+                                # 已认证的身份，随流处理交给下面的调用后钩子。
                                 user_api_key_dict=user_api_key_dict,
                             )
+                            # 为改写后的响应准备新字典。这里从网关的 `custom_headers` 取头，不使用前面的合并结果。
                             response_headers: Final = {
+                                # 字典推导式逐项复制头，忽略大小写剔除 `content-length`。
+                                # 改写可能改变响应体的字节数，所以不能沿用旧长度。
                                 k: v for k, v in custom_headers.items() if k.lower() != "content-length"
                             }
+                            # 此时已经收齐响应体，用普通 HTTP `Response` 一次发完，不再把它当作实时出块的流。
                             return Response(
+                                # 把护栏处理过的完整字节串作为 HTTP 响应体。
                                 content=modified_bytes,
+                                # 给缓冲改写这条路径固定返回 200。`status` 来自第三方库 `fastapi`，提供 HTTP 状态常量。
                                 status_code=status.HTTP_200_OK,
+                                # 媒体类型由供应商处理器决定。Bedrock 用 `application/vnd.amazon.eventstream`。
                                 media_type=self._passthrough_event_stream_media_type(),
+                                # 应用剔除了旧长度的头，让响应按实际字节数生成长度。
                                 headers=response_headers,
                             )
 
                         # For passthrough routes, stream directly without error parsing
                         # since we're dealing with raw binary data (e.g., AWS event streams)
+                        # 否则直接包装上游流。同文件这个 `StreamingResponse` 子类会在发送结束或中断时尝试关闭迭代器。
                         return _UpstreamClosingStreamingResponse(
+                            # 把上游迭代器当响应体，每次取一块原始数据，不套 OpenAI 的 SSE 错误解析。
                             content=generator,  # pyright: ignore[reportArgumentType]  # generator-configured StreamingResponse
+                            # 上游对象若带 HTTP 状态就沿用，没有 `status_code` 属性时用 200。
                             status_code=getattr(response, "status_code", status.HTTP_200_OK),
+                            # 仍按供应商选择媒体类型。没有配置媒体类型时返回 `None`，不另加类型。
                             media_type=self._passthrough_event_stream_media_type(),
+                            # 传入上游头与网关头的合并结果，让框架随原始响应体一起发送。
                             headers=streaming_headers,
                         )
+                    # 对象不是异步迭代器时，当成带状态码、头和响应体的上游 HTTP 响应处理。
                     else:
+                        # 先试非流式透传护栏路径。同类方法只处理符合状态与媒体类型条件的响应，不能处理就返回 `None`。
                         _early = await self._handle_non_streaming_allm_passthrough_route(
+                            # 原始上游响应，辅助方法从中取状态码、媒体类型和完整响应体。
                             response=response,
+                            # 提供回调管理器，辅助方法用它触发响应头钩子和调用后处理。
                             proxy_logging_obj=proxy_logging_obj,
+                            # 调用方身份，交给辅助方法中的钩子。
                             user_api_key_dict=user_api_key_dict,
+                            # 网关已计算的头，辅助方法用它与原始上游头合并。
                             custom_headers=custom_headers,
+                            # 把原始请求头转成普通字典，供响应头钩子判断应追加什么。
                             request_headers=dict(request.headers),
                         )
+                        # 非 `None` 表示辅助方法已准备好完整的 HTTP 响应。
                         if _early is not None:
+                            # 直接返回它，不再执行本方法末尾通用的输出处理。
                             return _early
+                        # 辅助方法未接管时，使用第三方库 `fastapi.responses` 的 `StreamingResponse` 逐块转发。
                         return StreamingResponse(
+                            # `aiter_bytes()` 提供按块异步读取响应体的迭代器，不用先读完整体。
                             content=response.aiter_bytes(),
+                            # 保留上游状态码，例如让客户端收到上游的非 200 状态而不是默认 200。
                             status_code=response.status_code,
+                            # 加上前面合并的透传头和网关头。
                             headers=streaming_headers,
                         )
+                # 第二种路径：Anthropic Messages，需要按该接口的 SSE 事件格式发送数据。
                 elif route_type == "anthropic_messages":
                     # Check if response is actually a streaming response (async generator)
                     # Non-streaming responses (dict) should be returned directly
                     # This handles cases like websearch_interception agentic loop
                     # which returns a non-streaming dict even for streaming requests
+                    # 只包装实际的流。即便请求指定流式，有些拦截逻辑也可能返回普通 dict，继续走下方非流式收尾。
                     if self._is_streaming_response(response):
+                        # 在日志对象上挂断线后的失败回调。若后台继续读流时出错，仍会通知 `post_call_failure_hook`。
                         self._arm_detached_stream_failure_hook(
+                            # 把当前调用的日志对象作为回调的挂载位置。
                             logging_obj=logging_obj,
+                            # 让回调保留已认证身份，之后处理失败时用它关联调用方。
                             user_api_key_dict=user_api_key_dict,
+                            # 保留网关钩子管理器，回调将通过它上报失败。
                             proxy_logging_obj=proxy_logging_obj,
                         )
+                        # 用同类的 Anthropic 序列化入口把上游流包装成 SSE 流，例如 `event: message_start` 加 `data:`。
                         selected_data_generator = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+                            # 未序列化的上游流，作为每个事件的数据来源。
                             response=response,
+                            # 调用方身份，用于生成器中的失败回调等处理。
                             user_api_key_dict=user_api_key_dict,
+                            # 处理后的请求数据，供生成器在流生命周期中读取或记入状态。
                             request_data=self.data,
+                            # 提供网关钩子管理器，供生成器处理流结束或出错。
                             proxy_logging_obj=proxy_logging_obj,
+                            # 原始 HTTP 请求，供生成器在流处理时判定客户端是否断开。
                             request=request,
+                            # 提供一个可选的模型名，给 `message_start` 事件里的 `model` 使用。
                             restamp_model=(
+                                # 本文件的辅助函数会查 `metadata` 和 `litellm_metadata` 中的原始模型名开关。
+                                # 开关为 `True` 时传 `None`，不替换供应商名，否则传客户端起初请求的名字。
                                 None if _should_return_raw_model_name(self.data) else requested_model_from_client
                             ),
                         )
+                        # 保活包装器来自 litellm 内部模块 litellm.proxy.common_utils.sse_keepalive。
+                        # 它在等待下一个事件超时后插入 Anthropic `ping`，也覆盖第一个真实事件到来前的空档。
                         selected_data_generator = wrap_sse_stream_with_keepalive_pings(
+                            # 待包装的 SSE 流。保活层继续从它异步读取原本的事件。
                             stream=selected_data_generator,
+                            # 取 `litellm` 包的模块级 Anthropic 保活间隔，单位秒。无有效间隔时辅助函数直接返回原流。
                             ping_interval_seconds=litellm.anthropic_sse_ping_interval_seconds,
                         )
                     # Non-streaming response - fall through to normal response handling
+                # 其它流式接口若提供了生成器工厂，就走调用方自定义的序列化方式。
                 elif select_data_generator:
+                    # 用传入的回调构造要返回给客户端的流。例如 chat 路径把模型分块转成 OpenAI 兼容 SSE。
                     selected_data_generator = select_data_generator(
+                        # 作为输入的上游响应或流，回调从这里读取待发的内容。
                         response=response,
+                        # 向回调传入调用方身份，供它执行记录和错误处理。
                         user_api_key_dict=user_api_key_dict,
+                        # 传入处理后的请求数据，包括前面另存的客户端原始模型名。
                         request_data=self.data,
+                        # HTTP 请求对象，回调可以用它关联断线和请求状态。
                         request=request,
                     )
+                    # Responses API 的 SSE 额外需要登记代码执行容器的归属，否则之后访问容器文件时无法校验归属。
                     if route_type == "aresponses":
+                        # 用带登记逻辑的外层生成器替换已有的流。括号只是为了换行，不会创建元组。
                         selected_data_generator = (
+                            # 同类的包装方法转发各 SSE 分块，看到完成响应时，会先登记容器归属再放行对应的分块。
                             ProxyBaseLLMRequestProcessing._wrap_responses_stream_for_container_ownership(
+                                # 原始上游流，包装器要从它读取 `completed_response`，已序列化的分块不是登记的数据源。
                                 original_stream_response=response,
+                                # 原来的 SSE 生成器，外层依次转发它产出的字符串。
                                 wrapped_generator=selected_data_generator,
+                                # 已认证的调用方身份，登记时据此将容器关联到创建者。
                                 user_api_key_dict=user_api_key_dict,
                             )
                         )
+                # 有生成器才提前返回流式响应。仍是 `None` 时落到下面通用的输出处理。
                 if selected_data_generator is not None:
+                    # 本文件的 `create_response` 先读首块：首块可确定为错误时返回 JSON 错误，正常时包装成 HTTP 流。
                     return await create_response(
+                        # 传入刚选好的生成器，首块和后面的 SSE 正文都从它读取。
                         generator=selected_data_generator,
+                        # 标明 HTTP `Content-Type` 是 `text/event-stream`，让客户端按 SSE 拆分帧。
                         media_type="text/event-stream",
+                        # 先传当前的网关响应头，首块未能刷新头时仍有头可用。
                         headers=custom_headers,
+                        # 传原始请求，让首块等待支持客户端断线处理。
                         request=request,
+                        # 传函数本身，不是现在调用。首块读到后再调用它，才能反映首块前已经发生的备用部署切换。
                         refresh_headers=refresh_stream_headers,
+                        # 传通用配置，辅助函数据此决定首块错误的 JSON 里是否带调用 ID。
                         general_settings=general_settings,
                     )
 
@@ -2818,47 +3127,87 @@ class ProxyBaseLLMRequestProcessing:
             # no early-return route consumed the CSW (hypothetical fallthrough).
             # Clear the closure so guardrails run inline as before — this
             # preserves blocking behavior and avoids double invocation.
+            # 能执行到这里说明没有返回流式响应。检查是否还有为流结束准备的回调挂在日志对象上。
             if getattr(logging_obj, "_on_deferred_stream_complete", None):
+                # 清掉回调，让护栏在下面直接运行。这样可以拦截当前响应，也不会走两次护栏。
                 logging_obj._on_deferred_stream_complete = None
 
+            # 通用透传如果还没返回，先试用专门处理普通 HTTP 响应体的路径。
             if route_type == "allm_passthrough_route":
+                # 同类的 `get_custom_headers` 把调用、额度、耗时等数据汇成响应头字典，交给透传处理器使用。
                 _non_streaming_custom_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+                    # 认证结果提供 key 的限额、预算和已花费金额，用于对应的 `x-litellm-*` 头。
                     user_api_key_dict=user_api_key_dict,
+                    # 把日志对象的本次调用 ID 放进 `x-litellm-call-id`，客户端可用它关联日志。
                     call_id=logging_obj.litellm_call_id,
+                    # 实际部署的 ID，用于 `x-litellm-model-id`，和请求里 `support-chat` 这种别名是两回事。
                     model_id=model_id,
+                    # 缓存标识，用于 `x-litellm-cache-key`。没有时不输出这个头。
                     cache_key=cache_key,
+                    # 上游接口地址。生成头的方法会去掉查询参数再写入 `x-litellm-model-api-base`。
                     api_base=api_base,
+                    # 网关版本，用于 `x-litellm-version`。
                     version=version,
+                    # 此前从响应内部元数据取出的费用，用于响应费和更新后的 key 消费头。
                     response_cost=response_cost,
+                    # 从认证结果读取允许的模型区域，用于区域头。属性不存在时传空字符串。
                     model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
+                    # 批量竞速路径的标记，存在时会转成文本写到相应的 `x-litellm-*` 头。
                     fastest_response_batch_completion=fastest_response_batch_completion,
+                    # 整份请求数据。生成头的方法从它读取限流剩余量、分类费用等信息。
                     request_data=self.data,
+                    # 处理前读取的响应内部元数据，供生成头的方法取回调耗时等字段。
                     hidden_params=hidden_params,
+                    # 日志对象，供生成头的方法补充部署名称、耗时和费用明细。
                     litellm_logging_obj=logging_obj,
+                    # `**` 把字典展开为命名参数。例如 `{"x-upstream-id": "abc"}` 的值会加入额外头。
                     **additional_headers,
                 )
+                # 尝试根据普通上游响应的媒体类型执行护栏。辅助方法可直接构造改写后的 JSON 或事件流响应。
                 _early = await self._handle_non_streaming_allm_passthrough_route(
+                    # 上游 HTTP 响应，包含要检查的状态码、头和原始响应体。
                     response=response,
+                    # 网关管理器，辅助方法借它触发响应头和调用成功的钩子。
                     proxy_logging_obj=proxy_logging_obj,
+                    # 已认证身份，辅助方法转交给这些钩子。
                     user_api_key_dict=user_api_key_dict,
+                    # 这一分支生成的网关头，辅助方法把它们与上游头一起处理。
                     custom_headers=_non_streaming_custom_headers,
+                    # 把入站 HTTP 头复制成普通字典，供辅助方法内的头部钩子使用。
                     request_headers=dict(request.headers),
                 )
+                # 赋到 `_early` 的值如果不是 `None`，说明透传辅助方法已经接管了最终响应。
                 if _early is not None:
+                    # 直接发送透传响应，不再走通用钩子和头部整理，但 `finally` 仍会执行。
                     return _early
 
+            # 调用 litellm 内部的 `litellm/proxy/utils.py:ProxyLogging.post_call_success_hook`。
+            # 它运行调用后策略管道、护栏和其它回调。返回的内容可能已被替换，所以要接回到 `response`。
             response = await proxy_logging_obj.post_call_success_hook(
+                # 传已处理的请求数据，用于合并模型级护栏、匹配当前请求和记录结果。
                 data=self.data,
+                # 传调用方身份，用于钩子判断是否适用于这把 key 的请求。
                 user_api_key_dict=user_api_key_dict,
+                # 传当前的上游响应，作为护栏检查或改写输出的输入。
                 response=response,
             )
+            # 两个函数来自 litellm 内部模块 litellm.litellm_core_utils.served_output_texts。
+            # 先提取护栏处理后的可见文本，例如 `("退款会退回原付款方式",)`，再写进日志对象供日志消费方使用。
+            # 提取不出受支持的文本时返回 `None`，记录函数不会写入。
             record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
+        # 接住这段后处理里的 `Exception`，如输出被护栏拒绝。它不捕获所有 `BaseException`。
         except Exception:
+            # 记录后处理失败，让下面的清理区分成功返回和抛异常。
             _exception_raised = True
+            # 不带参数的 `raise` 重新抛出当前异常，保留错误和回溯，交给外部处理。
             raise
+        # 无论提前返回、正常执行完还是抛错，都先经过 `finally` 清理。
         finally:
+            # 同类方法消费延迟成功日志的回调。成功就提交，失败就清除但不执行，以免同时记成功和失败。
             ProxyBaseLLMRequestProcessing._flush_deferred_async_logging(
+                # 提供暂存回调的日志对象。原生 OCR 的日志放行信号也由此方法处理。
                 logging_obj=logging_obj,
+                # 把当前后处理有没有抛出异常传进去，决定该不该执行成功日志回调。
                 exception_raised=_exception_raised,
             )
 
@@ -2870,102 +3219,179 @@ class ProxyBaseLLMRequestProcessing:
             # On normal streaming returns the closure must stay: CSW calls
             # it at stream end.  _exception_raised is function-scoped and
             # immune to outer exception context, avoiding false positives.
+            # 只在后处理捕获异常时检查悬空的流完成回调。正常返回流时保留回调，等流读完。
             if _exception_raised:
+                # 读取流完成回调。日志对象没有这项属性时用 `None`。
                 _deferred_fn: Final = getattr(logging_obj, "_on_deferred_stream_complete", None)
+                # 有回调才需要补救。这时流不会由正常的流式返回路径继续消费。
                 if _deferred_fn is not None:
+                    # 先清空回调槽，随后直接调度日志处理器，避免后续再次调用这段闭包。
                     logging_obj._on_deferred_stream_complete = None
+                    # 保护清理里的任务提交。提交失败只能记日志，不能盖掉本来要抛出的异常。
                     try:
+                        # 交给事件循环跑日志处理器，不在当前异常收尾阶段等待任务执行完成。
                         asyncio.create_task(
+                            # 用 `Logging.dispatch_success_handlers` 补做流的成功日志分发。
                             logging_obj.dispatch_success_handlers(
+                                # 传已经拿到的上游响应对象，不是刚捕获的异常。
                                 response,
+                                # 这里不额外提供缓存命中状态。
                                 cache_hit=None,
+                                # 不为这次补发指定新的开始时间。
                                 start_time=None,
+                                # 也不为这次补发指定新的结束时间。
                                 end_time=None,
+                                # 跳过仅执行同步处理器的特例。配置要求时仍可能提交旧版同步回调。
                                 prefer_async_handlers=True,
                             )
                         )
+                    # 这里接住的是提交后台任务时的异常，不是稍后异步任务里的异常。
                     except Exception as e:
+                        # litellm 内部 `litellm._logging` 的 `verbose_proxy_logger` 记录补发失败的异常和回溯。
                         verbose_proxy_logger.exception("Error in orphaned streaming async logging: %s", e)
 
+        # 从经过钩子处理后的响应重新读 `_hidden_params`，因为钩子可能改写或换掉了响应。
         hidden_params = get_hidden_params_dict(response)  # get any updated response headers
+        # 重新取响应附带的额外头。缺键、`None` 或其它假值都用空字典兜底。
         additional_headers = hidden_params.get("additional_headers", {}) or {}
 
+        # 旧费用是假值且当前响应也没有非 `None` 的费用时，才尝试从日志恢复费用。
         recover_response_cost: Final = not response_cost and hidden_params.get("response_cost") is None
+        # 给响应头选定费用值。下面按是否要恢复费用分两条路径。
         computed_cost_for_headers: Final = (
+            # 同类方法先读日志里存的数值，未存再按当前响应计算。此行还会把 `0.0` 等假值转为空串。
             self._response_cost_from_logging_obj(response=response, logging_obj=logging_obj) or ""
+            # 只在上面判定需要恢复缺失费用时，从日志获取费用。
             if recover_response_cost
+            # 否则继续用一开始从响应内部元数据取出的费用。
             else response_cost
         )
+        # 再根据调用类型决定响应头里的模型费用是否要归零。
         llm_cost_for_headers: Final = (
+            # 被识别为不计费的非推理调用时，响应头用数值 `0.0`。
             0.0
+            # litellm 内部 `litellm.litellm_core_utils.internal_call_metadata` 的函数用调用类型、元数据和响应判断。
+            # 普通推理调用在类型检查就返回 `False`，不用合并元数据。
             if is_unbilled_non_inference_call_from_params(logging_obj.call_type, logging_obj.litellm_params, response)
+            # 其余调用保留刚选定的模型费用。
             else computed_cost_for_headers
         )
+        # litellm 内部 `litellm.litellm_core_utils.core_helpers` 的函数选择 `metadata` 或 `litellm_metadata`。
+        # 它返回 `(键名, 字典)`，`_` 按惯例表示不用的键名。字典缺失或格式不对时会补到请求中。
         _, request_metadata_bucket = get_or_create_metadata_bucket(self.data)
+        # litellm 内部 `litellm.litellm_core_utils.llm_cost_calc.guardrail_cost` 的函数汇总护栏费用。
         guardrail_cost_for_headers: Final = guardrail_information_cost(
+            # 读取护栏写到内部元数据的条目。没有条目时传 `None`，费用函数给出 `0.0`。
             request_metadata_bucket.get("standard_logging_guardrail_information")
         )
+        # 响应头的总费用由模型费用和护栏费用组成。下面只在有正数护栏费时做加法。
         response_cost_for_headers: Final = (
+            # 为了可以做数值加法，模型费用是 `int` 或 `float` 才用它。占位空串等其它类型按零算。
             (llm_cost_for_headers if isinstance(llm_cost_for_headers, (int, float)) else 0.0)
+            # 加上这次请求累积的护栏费用。
             + guardrail_cost_for_headers
+            # 条件表达式的条件：护栏费用大于零才求上面的和。
             if guardrail_cost_for_headers > 0
+            # 否则沿用模型费用原值，包括表示没有费用的空字符串。
             else llm_cost_for_headers
         )
 
         # Always return the client-requested model name (not provider-prefixed internal identifiers)
         # for OpenAI-compatible responses.
+        # 只有前面存到非空的客户端模型名，才运行模型名回写逻辑。
         if requested_model_from_client:
+            # 本文件的辅助函数尝试把已有 `model` 改成客户端名，例如从内部部署名改回 `support-chat`。
+            # 没有 `model` 字段时不新增。模型回退、Azure Model Router 和批量竞速有单独保留或选名规则。
             _override_openai_response_model(
+                # 传要就地修改的响应字典或模型对象。
                 response_obj=response,
+                # 传保存在调用前的客户端模型名，避免用路由改写后的请求字段。
                 requested_model=requested_model_from_client,
+                # `f"...{值}"` 会插入当前调用 ID，记录模型名不一致时可据此在日志里定位请求。
                 log_context=f"litellm_call_id={logging_obj.litellm_call_id}",
+                # 如果元数据要求保留原始模型名，辅助函数直接返回，不做回写。
                 return_raw_model_name=_should_return_raw_model_name(self.data),
             )
 
+        # 把生成的头合并到 FastAPI 的响应对象。同名头更新为新值，响应体仍由方法返回。
         fastapi_response.headers.update(
+            # 用同一个头部构造器汇总非流式响应的调用标识、费用、耗时和 key 的限额。
             ProxyBaseLLMRequestProcessing.get_custom_headers(
+                # 从认证信息读取 key 的当前消费和各类限额。
                 user_api_key_dict=user_api_key_dict,
+                # 本次调用在日志里的 ID，用于在客户端和网关日志间关联请求。
                 call_id=logging_obj.litellm_call_id,
+                # 服务这次请求的部署 ID，用于模型 ID 头。
                 model_id=model_id,
+                # 初次从响应元数据取到的缓存标识，用于缓存头。
                 cache_key=cache_key,
+                # 初次取得的上游地址，用于不含查询串的接口地址头。
                 api_base=api_base,
+                # 网关版本号，用于版本头。
                 version=version,
+                # 使用上面计算的最终费用，可能含护栏费用，区别于透传提前返回时传入的原始费用。
                 response_cost=response_cost_for_headers,
+                # 从认证对象读取允许的模型区域。没有该属性时用空字符串。
                 model_region=getattr(user_api_key_dict, "allowed_model_region", ""),
+                # 保留之前提取的批量竞速标记，用于构造对应的头。
                 fastest_response_batch_completion=fastest_response_batch_completion,
+                # 传包含限流和分类信息的请求数据，供构造器补充相关头。
                 request_data=self.data,
+                # 传护栏之后重新取得的响应元数据，供构造器读取时间等信息。
                 hidden_params=hidden_params,
+                # 传日志对象，供构造器读取部署名称、耗时和费用拆分。
                 litellm_logging_obj=logging_obj,
+                # 把刷新后的额外头展开为命名参数，构造器会将额外值转成字符串。
                 **additional_headers,
             )
         )
 
+        # 仅对 dict 响应执行下面的键删除。对象形式的内部元数据不在这里处理。
         if isinstance(response, dict):
+            # 原地删去 `_hidden_params`，避免内部字段被当成公开 JSON 返回。没有键时 `pop(..., None)` 不报错。
             response.pop("_hidden_params", None)
 
+        # 只有至少一个元数据字典里的 `include_guardrail_response` 显式为 `True`，才尝试附上护栏信息。
         if include_guardrail_response_requested(self.data):
+            # 本文件的 `attach_guardrail_information` 会去掉匹配详情等敏感字段，给可扩展的响应附上护栏信息。
+            # 支持 dict 和允许额外字段的 Pydantic 对象：返回带新字段的副本，其他类型保持原样。
             response = attach_guardrail_information(  # rebind-ok: response tail rebinds the copied response
+                # 传当前响应和请求数据。辅助函数从后者取护栏记录，附到前者的副本里。
                 response=response, request_data=self.data
             )
 
         # Call response headers hook for non-streaming success
+        # 在响应体整理好后再触发非流式响应头钩子，允许插件根据最终内容补充 HTTP 头。
         callback_headers = await proxy_logging_obj.post_call_response_headers_hook(
+            # 处理后的请求数据，供回调读取路由和上下文。
             data=self.data,
+            # 调用方身份，回调可按该身份返回不同的头。
             user_api_key_dict=user_api_key_dict,
+            # 传最终处理后的响应，不是最早的上游原件。
             response=response,
+            # 原始 HTTP 请求头转成普通字典，供回调共同判断。
             request_headers=dict(request.headers),
         )
+        # 只在回调合并结果非空时修改最终头部。
         if callback_headers:
+            # 把回调生成的头合并到 FastAPI 响应，同名的网关头会被覆盖。
             fastapi_response.headers.update(callback_headers)
 
+        # litellm 内部 `litellm.proxy.auth.auth_utils` 的企业版限额检查使用 `sys.getsizeof` 测响应对象。
+        # 它测 Python 对象大小，不是序列化后的 HTTP 正文字节数。超出配置时抛出状态码 400 的 `ProxyException`。
         await check_response_size_is_safe(response=response)
 
+        # `in {...}` 检查路由名是否属于这个集合。这两条是 Responses API 的创建和读取路径。
         if route_type in {"aresponses", "aget_responses"}:
+            # 同类方法尝试登记响应内的代码执行容器归属，供之后访问容器文件时验证。登记出错会记日志。
             await ProxyBaseLLMRequestProcessing._record_container_owners_from_responses_if_needed(
+                # 传处理后的响应，登记方法从其中查找实际返回的容器 ID。
                 response=response,
+                # 传调用方身份，让登记记录能关联后续发起容器操作的主体。
                 user_api_key_dict=user_api_key_dict,
             )
 
+        # 把完成收尾的响应交还给接口。对于普通 dict 等返回值，FastAPI 生成 HTTP 正文并带上之前写的头。
         return response
 
     @staticmethod
